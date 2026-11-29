@@ -10,6 +10,10 @@ __pycache__/
 .env.*
 !.env.example
 auth-token
+.aws/
+.gcloud/
+.ssh/
+application_default_credentials.json
 *.pem
 *.key
 
@@ -26,3 +30,13 @@ Thumbs.db
 
 #txt
 text
+
+# Local configuration and runtime artifacts
+repositories.local.json
+.google-agents-cli/
+.coverage
+*.tmp
+*.swp
+# Preserve acceptance test reports
+!/reports/
+!/reports/*.log

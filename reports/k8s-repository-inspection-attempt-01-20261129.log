@@ -1,0 +1,8 @@
+Querying remote agent: http://127.0.0.1:8080 (mode: adk)
+[user]: /mnt/c/Users/HP/Desktop/motivalogic/github/ai-agent-workspc/k8s-ai-agent
+[git_agent]: 
+[tool_call: inspect_repository({})]
+[tool_response: inspect_repository -> {"success": false, "error": "Worktree safety check exceeded its limit"}]Worktree safety check exceeded its limit
+
+Session: e1ca71a3-ffbd-4d9a-927a-ec0c9cde28b7
+  Resume with: agents-cli run "<message>" --url "http://127.0.0.1:8080" --mode adk --app-name "git_agent" --session-id e1ca71a3-ffbd-4d9a-927a-ec0c9cde28b7
