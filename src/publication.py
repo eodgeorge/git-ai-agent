@@ -1,24 +1,29 @@
 """Plan and execute an explicitly approved Git publication."""
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shlex
 import re
 import shutil
 import subprocess
 import sys
 from time import monotonic
+from urllib.error import HTTPError, URLError
 
-from .acceptance_session import _SESSION_URL, _request, completed_review
-from .git_tools import InspectionError, _GIT_ENV, GIT, _parts
-from .publication_remote import Destination, GitHub, destination_for, existing_slug, remote_config
+from .acceptance_session import (
+    ADK_APP, ADK_URL, ADK_USER, FAILURES, _SESSION_URL, _request, completed_review, review_metadata,
+)
+from .git_tools import InspectionError, UnsupportedGitConfig, _GIT_ENV, GIT, _parts
+from .publication_remote import Destination, GitHub, destination_for, remote_config
+from .publication_pr import PullRequest, execute_pr, make_pr_plan
 from .publication_repo import (
     MAX_CONTENT, MAX_HISTORY, MAX_HISTORY_BYTES, MAX_HISTORY_OBJECTS,
-    PublicationError, RepositoryState, changed_file, git_read, git_write, next_number,
-    oid, publication_risk, repository_state, show_path,
+    PublicationError, RepositoryState, changed_file, conversion_blocks, git_read, git_write, next_number,
+    oid, publication_risk, repository_state, show_path, validate_branch,
 )
 from .security import has_secret
 
@@ -38,6 +43,9 @@ class Plan:
     reviews: tuple[str, ...]
     message: str | None
     identity: tuple[tuple[str, str], ...] = ()
+    base: str = "main"
+    bootstrap: bool = False
+    request_pr: bool = False
 
     @property
     def challenge(self) -> str:
@@ -73,25 +81,43 @@ def _identity(repo: Path) -> tuple[tuple[str, str], ...]:
 
 
 def _outgoing(state: RepositoryState, destination: Destination) -> tuple[tuple[str, ...], set[str]]:
-    """Screen every outgoing commit and the file contents of its tree."""
+    """Screen commit metadata and paths introduced beyond verified remote ancestry."""
+    if destination.empty is None:
+        raise PublicationError("Destination history was not verified.")
+    if not destination.empty and not (destination.tip or destination.base_tip):
+        raise PublicationError("Destination is nonempty and the approved base is missing. Select an existing base.")
     if not state.head:
-        if destination.tip:
-            raise PublicationError("An unborn branch cannot overwrite a remote branch.")
+        if not destination.empty:
+            raise PublicationError("An unborn branch cannot publish into existing destination history.")
         return (), set()
     repo = state.repository
-    if destination.tip:
+    anchors = tuple(dict.fromkeys(tip for tip in (destination.tip, destination.base_tip) if tip))
+    for anchor in anchors:
         try:
-            git_read(repo, ("merge-base", "--is-ancestor", destination.tip, state.head))
+            if git_read(repo, ("cat-file", "-t", anchor), 32) != b"commit\n":
+                raise InspectionError("Remote branch tip is not a commit")
         except InspectionError as error:
-            raise PublicationError("Remote history is divergent or unavailable locally.") from error
-    terms = (state.head,) + ((f"^{destination.tip}",) if destination.tip else ())
-    commits = tuple(oid(line.decode()) for line in git_read(
-        repo, ("rev-list", f"--max-count={MAX_HISTORY + 1}", *terms, "--"),
-    ).splitlines())
+            raise PublicationError(
+                "A verified remote tip is unavailable locally. Fetch the approved remote refs separately and replan."
+            ) from error
+    try:
+        if destination.tip:
+            git_read(repo, ("merge-base", "--is-ancestor", destination.tip, state.head))
+        if destination.base_tip:
+            git_read(repo, ("merge-base", destination.base_tip, state.head), 128)
+        commits = tuple(oid(line.decode()) for line in git_read(
+            repo, ("rev-list", f"--max-count={MAX_HISTORY + 1}", state.head,
+                   *(f"^{anchor}" for anchor in anchors), "--"),
+        ).splitlines())
+    except InspectionError as error:
+        raise PublicationError(
+            "Remote history is divergent, unrelated or incomplete locally. Verify ancestry before replanning."
+        ) from error
     if len(commits) > MAX_HISTORY:
         raise PublicationError("Outgoing history exceeds the commit screening limit.")
     end = monotonic() + 25
     cache: dict[str, bytes] = {}
+    findings: dict[tuple[str, str], tuple[str, str] | None] = {}
     remaining = MAX_HISTORY_BYTES
     reviews = set()
     entries_seen = 0
@@ -104,12 +130,21 @@ def _outgoing(state: RepositoryState, destination: Destination) -> tuple[tuple[s
                                if line.startswith((b"author ", b"committer ")))
         if publication_risk("commit-message.txt", identities + b"\n" + message):
             raise PublicationError("Outgoing commit metadata requires independent review or cleanup.")
+        parents = [oid(line[7:].decode()) for line in header.splitlines() if line.startswith(b"parent ")]
+        # A first-parent delta screens content introduced by merges too. Unchanged
+        # paths are inherited from a screened commit or from verified remote ancestry.
+        comparison = (parents[0], commit) if parents else ("--root", commit)
+        changed = set(git_read(repo, ("diff-tree", "-r", "--no-commit-id", "--name-only", "-z",
+                                     "--no-renames", "--no-ext-diff", "--no-textconv",
+                                     "--ignore-submodules=none", *comparison, "--")).split(b"\0"))
         for record in filter(None, git_read(repo, ("ls-tree", "-r", "-z", commit)).split(b"\0")):
             entries_seen += 1
             if entries_seen > 20_000 or monotonic() >= end:
                 raise PublicationError("Outgoing tree screening exceeded its entry or time limit.")
             fields, _, path_bytes = record.partition(b"\t")
             mode, kind, blob = fields.split()
+            if path_bytes not in changed:
+                continue
             path = os.fsdecode(path_bytes)
             _parts(path)
             if mode not in {b"100644", b"100755"} or kind != b"blob":
@@ -123,19 +158,51 @@ def _outgoing(state: RepositoryState, destination: Destination) -> tuple[tuple[s
                 except InspectionError as error:
                     raise PublicationError("An outgoing blob exceeds screening limits or is unavailable.") from error
                 remaining -= len(cache[key])
-            risk = publication_risk(path, cache[key])
+            entry = (path, key)
+            if entry not in findings:
+                findings[entry] = publication_risk(path, cache[key])
+            risk = findings[entry]
             if risk and risk[0] == "blocked":
-                raise PublicationError("Outgoing history contains blocked content. Nothing can be pushed.")
+                label = show_path(path, entries_seen)
+                raise PublicationError(
+                    f"Outgoing history contains blocked content in {commit[:12]} {label}: {risk[1]}."
+                )
             if risk:
                 reviews.add(f"{commit[:12]}:{path}")
     return commits, reviews
 
 
+def _publication_policy(
+    state: RepositoryState, destination: Destination, base: str, bootstrap: bool,
+) -> None:
+    """Enforce branch and tracking policy for planning, execution and recovery."""
+    validate_branch(base)
+    if state.branch in {"main", base} or destination.protected:
+        if not (bootstrap and state.branch == "main" and destination.empty and destination.tip is None):
+            raise PublicationError("Direct publication to a protected base branch is blocked.")
+    elif bootstrap:
+        raise PublicationError("Main bootstrapping requires the local main branch.")
+    expected = {"remote": destination.name, "merge": f"refs/heads/{state.branch}",
+                "pushremote": destination.name}
+    settings = dict(state.upstream)
+    if (len(settings) != len(state.upstream)
+            or any(expected[key] != value for key, value in state.upstream)
+            or ("remote" in settings) != ("merge" in settings)):
+        raise PublicationError("Configured upstream or push remote differs from the intended branch.")
+
+
+def _recovery(repo: Path, *options: str) -> None:
+    """Print an exact command for a newly approved recovery plan."""
+    print("Recovery command: " + shlex.join(("bash", "scripts/publish.sh", str(repo), *options)), flush=True)
+
+
 def make_plan(
     state: RepositoryState, destination: Destination, selected: tuple[str, ...],
-    description: str | None, *, push_only: bool = False,
+    description: str | None, *, push_only: bool = False, base: str = "main", bootstrap: bool = False,
+    request_pr: bool = False,
 ) -> Plan:
     """Build a plan, screening all selected paths and every outgoing commit."""
+    _publication_policy(state, destination, base, bootstrap)
     if push_only and (selected or not state.head):
         raise PublicationError("Push-only recovery requires an existing commit and no staged selection.")
     if not selected and not push_only:
@@ -148,10 +215,10 @@ def make_plan(
         raise PublicationError("The index contains unrelated staged changes. Resolve them separately.")
     files = []
     reviews = set()
-    for path in sorted(selected):
+    for number, path in enumerate(sorted(selected), 1):
         digest, risk = changed_file(state, path)
         if risk and risk[0] == "blocked":
-            raise PublicationError("A selected path is blocked by local publication screening.")
+            raise PublicationError(f"Selected path {show_path(path, number)} is blocked: {risk[1]}.")
         if risk:
             reviews.add(path)
         files.append((path, digest))
@@ -164,7 +231,7 @@ def make_plan(
         identity = _identity(state.repository)
     outgoing, history_reviews = _outgoing(state, destination)
     reviews.update(history_reviews)
-    return Plan(state, destination, tuple(files), outgoing, tuple(sorted(reviews)), message, identity)
+    return Plan(state, destination, tuple(files), outgoing, tuple(sorted(reviews)), message, identity, base, bootstrap, request_pr)
 
 
 def _stage_paths(repo: Path, plan: Plan) -> None:
@@ -172,7 +239,14 @@ def _stage_paths(repo: Path, plan: Plan) -> None:
     paths = tuple(path for path, _ in plan.files)
     if sum(len(os.fsencode(path)) + 1 for path in paths) > 96 * 1024:
         raise PublicationError("Selected path list exceeds the staging argument limit.")
-    git_write(repo, ("add", "--", *paths))
+    updates = tuple(path for path, digest in plan.files if digest is not None)
+    deletions = tuple(path for path, digest in plan.files if digest is None)
+    if updates:
+        git_write(repo, ("add", "--", *updates))
+    if deletions:
+        # Remove only the approved index entries. Git add rejects deleted paths
+        # under a newly ignored directory and could read bytes if one reappeared.
+        git_write(repo, ("update-index", "--force-remove", "--", *deletions))
     _verify_stage(repo, plan)
 
 
@@ -220,34 +294,72 @@ def _verify_commit_contents(repo: Path, commit: str, plan: Plan) -> None:
             raise PublicationError("Committed content differs from the approved plan.")
 
 
-def _remote_unchanged(client: GitHub, plan: Plan, *, created: bool = False) -> None:
-    """Recheck visibility and remote tip without changing the approved target."""
-    destination = plan.destination
+def _remote_unchanged(
+    client: GitHub, state: RepositoryState, destination: Destination, base: str, *, created: bool = False,
+) -> None:
+    """Recheck the approved destination identity, protection and ancestry."""
     visibility = client.visibility(destination.slug)
     expected = destination.visibility if created or not destination.create else None
     if visibility != expected:
         raise PublicationError("Remote existence or visibility changed. Obtain fresh approval.")
-    if visibility is not None and client.tip(destination, plan.state.branch) != destination.tip:
-        raise PublicationError("Remote branch changed. Obtain fresh approval.")
+    if visibility is not None:
+        actual = client.history_refs(destination, state.branch, base)
+        if actual != (destination.tip, destination.base_tip, destination.empty):
+            raise PublicationError("Remote branch, base or empty state changed. Obtain fresh approval.")
+        protected = client.protected(destination, state.branch)
+        if protected and not (state.branch == "main" and destination.empty and destination.tip is None):
+            raise PublicationError("Direct publication to a protected branch is blocked.")
+        if not created and protected != destination.protected:
+            raise PublicationError("Remote branch protection changed. Obtain fresh approval.")
 
 
-def execute(client: GitHub, plan: Plan, approval: str, *, interactive: bool) -> None:
+def _verified_upstream(repo: Path, destination: Destination, branch: str, commit: str) -> str:
+    """Verify the configured tracking ref and its object after publication."""
+    expected = f"refs/remotes/{destination.name}/{branch}"
+    try:
+        ref = git_read(repo, ("rev-parse", "--symbolic-full-name", "@{upstream}"), 512).decode().strip()
+        tip = git_read(repo, ("rev-parse", "--verify", "@{upstream}"), 512).decode().strip()
+    except InspectionError as error:
+        raise PublicationError("The remote already has the commit. Verify local tracking separately or use --pr-only.") from error
+    if ref != expected or tip != commit:
+        raise PublicationError("The remote already has the commit but tracking differs. Verify tracking or use --pr-only.")
+    return ref.removeprefix("refs/remotes/")
+
+
+def _require_pr_changes(repo: Path, base_tip: str | None, head: str) -> None:
+    """Check the local three-dot comparison before pushing a branch intended for a PR."""
+    if not base_tip:
+        raise PublicationError("The approved remote PR base is missing.")
+    common = oid(git_read(repo, ("merge-base", base_tip, head), 128).decode().strip())
+    if not git_read(repo, ("diff-tree", "-r", "--no-commit-id", "--name-only", "-z",
+                           "--no-renames", common, head, "--")):
+        raise PublicationError("The feature tree has no changes relative to its PR merge base.")
+
+
+def execute(
+    client: GitHub, plan: Plan, approval: str, *, interactive: bool, write_attempts: list[str] | None = None,
+) -> str | None:
     """Execute the approved writes with checkpoints and no rollback or retry."""
     if not interactive or approval != plan.challenge:
         raise PublicationError("Explicit interactive approval was not provided.")
     state, destination = plan.state, plan.destination
     repo = state.repository
+    attempts = write_attempts if write_attempts is not None else []
+    _publication_policy(state, destination, plan.base, plan.bootstrap)
     if repository_state(str(repo)) != state:
         raise PublicationError("Local repository changed. Obtain fresh approval.")
     if plan.message and _identity(repo) != plan.identity:
         raise PublicationError("Git identity changed. Obtain fresh approval.")
-    _remote_unchanged(client, plan)
+    _remote_unchanged(client, state, destination, plan.base)
     if repository_state(str(repo)) != state:
         raise PublicationError("Local repository changed. Obtain fresh approval.")
     if not plan.message and state.head == destination.tip and not destination.configure:
+        assert state.head is not None
+        _verified_upstream(repo, destination, state.branch, state.head)
         print("No changes and no outgoing commit. No writes performed.", flush=True)
-        return
+        return state.head
     if not state.initialised:
+        attempts.append("initialisation")
         try:
             (repo / ".git").mkdir(mode=0o700, exist_ok=False)
         except FileExistsError as error:
@@ -255,10 +367,12 @@ def execute(client: GitHub, plan: Plan, approval: str, *, interactive: bool) -> 
         git_write(repo, ("init", "--template=", "--initial-branch=main"))
         print("Completed: initialised Git on main.", flush=True)
     if destination.create:
+        attempts.append("remote repository creation")
         client.create(destination)
         print("Completed: created approved GitHub repository.", flush=True)
-        _remote_unchanged(client, plan, created=True)
+        _remote_unchanged(client, state, destination, plan.base, created=True)
     if destination.configure:
+        attempts.append("remote configuration")
         git_write(repo, ("remote", "add", "--", destination.name, destination.url))
         print("Completed: configured approved remote.", flush=True)
     current = repository_state(str(repo))
@@ -270,10 +384,13 @@ def execute(client: GitHub, plan: Plan, approval: str, *, interactive: bool) -> 
         for path, digest in plan.files:
             if path not in current.changes or changed_file(current, path)[0] != digest:
                 raise PublicationError("Approved worktree content changed before staging.")
+        attempts.append("staging")
         _stage_paths(repo, plan)
         print("Completed: staged and verified approved paths.", flush=True)
-        if git_read(repo, ("symbolic-ref", "--quiet", "--short", "HEAD"), 512).decode().strip() != state.branch:
+        ref = git_read(repo, ("symbolic-ref", "--quiet", "HEAD"), 512).decode().strip()
+        if ref != f"refs/heads/{state.branch}":
             raise PublicationError("Branch changed before commit.")
+        attempts.append("commit")
         git_write(repo, ("commit", "--no-gpg-sign", "-m", plan.message), {**_GIT_ENV, **dict(plan.identity)})
         committed = repository_state(str(repo))
         commit = committed.head
@@ -288,46 +405,67 @@ def execute(client: GitHub, plan: Plan, approval: str, *, interactive: bool) -> 
             raise PublicationError("Local commit paths differ from the approved plan.")
         _verify_commit_contents(repo, commit, plan)
         print(f"Completed: created commit {commit}. Preserve it if push fails.", flush=True)
-    _remote_unchanged(client, plan, created=destination.create)
-    # Config and ref mutations above are bounded. Reject drift before network writes.
-    actual_remote = remote_config(repo, True).get(destination.name, {})
-    if existing_slug(destination.name, actual_remote).lower() != destination.slug.lower():
-        raise PublicationError("Effective Git push destination changed.")
-    latest = repository_state(str(repo))
-    if latest.head != commit or latest.branch != state.branch:
-        raise PublicationError("Local HEAD changed before push.")
-    client.push(repo, destination, state.branch)
-    print("Completed: pushed the approved branch.", flush=True)
-    verified = repository_state(str(repo))
-    upstream = git_read(repo, ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"), 512).decode().strip()
-    if (verified.head != commit or verified.branch != state.branch
-            or client.visibility(destination.slug) != destination.visibility
-            or client.tip(destination, state.branch) != commit
-            or upstream != f"{destination.name}/{state.branch}"):
-        raise PublicationError("Publication verification failed. Inspect local and remote state.")
-    print(f"Verified: {commit} on {state.branch}, upstream {upstream}; "
-          f"{len(verified.changes)} remaining worktree changes.", flush=True)
-    for index, (path, status) in enumerate(sorted(verified.changes.items()), 1):
-        print(f"  {status} {show_path(path, index)}", flush=True)
+    assert commit is not None
+    try:
+        if plan.request_pr:
+            _require_pr_changes(repo, destination.base_tip, commit)
+        latest = repository_state(str(repo))
+        if latest.head != commit or latest.branch != state.branch:
+            raise PublicationError("Local HEAD changed before push.")
+        _publication_policy(latest, destination, plan.base, plan.bootstrap)
+        _remote_unchanged(client, state, destination, plan.base, created=destination.create)
+        attempts.append("push")
+        client.push(repo, destination, state.branch, commit)
+        print("Completed: pushed the approved branch.", flush=True)
+        verified = repository_state(str(repo))
+        if (verified.head != commit or verified.branch != state.branch
+                or client.visibility(destination.slug) != destination.visibility
+                or client.tip(destination, state.branch) != commit):
+            raise PublicationError("Publication verification failed. Inspect local and remote state.")
+        upstream = _verified_upstream(repo, destination, state.branch, commit)
+        print(f"Verified: {commit} on {state.branch}, upstream {upstream}; "
+              f"{len(verified.changes)} remaining worktree changes.", flush=True)
+        for index, (path, status) in enumerate(sorted(verified.changes.items()), 1):
+            print(f"  {status} {show_path(path, index)}", flush=True)
+        return commit
+    except (PublicationError, InspectionError, OSError, ValueError, RuntimeError, KeyboardInterrupt):
+        options = ["--push-only", f"--base={plan.base}"]
+        if plan.bootstrap:
+            options.append("--bootstrap-main")
+        if plan.request_pr:
+            options.append("--pr")
+        _recovery(repo, *options)
+        raise
 
 
-def _inventory(state: RepositoryState) -> list[str]:
+def _inventory(state: RepositoryState) -> tuple[list[str], set[str]]:
     """Show all changed paths including ones omitted from Gemini's bounded review."""
     print(f"Repository: {state.repository}\nInitialised: {state.initialised}\n"
           f"Branch: {state.branch}\nHEAD: {state.head or 'unborn'}\nState fingerprint: {state.digest}")
+    settings = dict(state.upstream)
+    remote, merge = settings.get("remote"), settings.get("merge")
+    tracking = f"{remote}/{merge.removeprefix('refs/heads/')}" if remote and merge else "none"
+    print(f"Configured upstream: {tracking if re.fullmatch(r'[A-Za-z0-9_./-]+', tracking) and not has_secret(tracking) else '[withheld]'}")
     paths = sorted(state.changes)
     if len(paths) > _MAX_PLAN_FILES:
         raise PublicationError("Changed paths exceed the publication inventory limit.")
     end = monotonic() + 25
+    blocked = set()
+    restricted = 0
     for number, path in enumerate(paths, 1):
         if monotonic() >= end:
             raise PublicationError("Publication inventory reached its screening deadline.")
         _, risk = changed_file(state, path)
         finding = f" [{risk[0]}: {risk[1]}]" if risk else ""
+        if risk and risk[0] == "blocked":
+            blocked.add(path)
+        elif risk:
+            restricted += 1
         print(f"  {number}: {state.changes[path]} {show_path(path, number)}{finding}")
+    print(f"Changed paths: {len(paths)}; blocked: {len(blocked)}; restricted: {restricted}.")
     print("Review every selected file locally, including any files omitted or withheld by Gemini. "
           "Ignored untracked files are excluded.")
-    return paths
+    return paths, blocked
 
 
 def _read_selection(paths: list[str]) -> tuple[str, ...]:
@@ -348,7 +486,9 @@ def _report_plan(plan: Plan) -> None:
     """Display all approval inputs without exposing credential-like filenames."""
     dest = plan.destination
     print(f"Destination: {dest.url} ({dest.visibility}); remote {dest.name}; "
-          f"remote tip {dest.tip or 'empty or to create'}")
+          f"remote branch tip {dest.tip or 'absent'}; remote base tip {dest.base_tip or 'absent'}; "
+          f"remote empty={dest.empty}")
+    print(f"Protected base: {plan.base}; bootstrap main: {plan.bootstrap}")
     print(f"Operations: initialise={not plan.state.initialised}, create={dest.create}, "
           f"configure={dest.configure}, commit={plan.message or 'none'}, push={plan.state.branch}")
     numbers = {path: number for number, path in enumerate(sorted(plan.state.changes), 1)}
@@ -369,72 +509,189 @@ def _report_plan(plan: Plan) -> None:
     if plan.files or plan.reviews:
         if input("Type REVIEWED after checking all selected and restricted items locally: ") != "REVIEWED":
             raise PublicationError("Selected or restricted content was not manually reviewed.")
-    print(f"Approval binds Git identity, exact paths and bytes, index, branch, HEAD, destination and visibility.\n"
+    print(f"Approval binds Git identity, exact paths and bytes, index, branch, HEAD, destination, visibility and verified remote history.\n"
           f"Type exactly: {plan.challenge}", flush=True)
+
+
+class SessionReadinessError(PublicationError):
+    """The CLI did not send a recommendation request."""
+
+
+def _session_identity(session: dict, session_id: str) -> bool:
+    """Match the installed CLI's ADK application, user and session tuple."""
+    return (session.get("id"), session.get("appName"), session.get("userId")) == (
+        session_id, ADK_APP, ADK_USER,
+    )
+
+
+def _ready_session() -> str:
+    """Create and retrieve the same fresh session before any inference."""
+    try:
+        created = _request(_SESSION_URL, create=True)
+    except HTTPError as error:
+        raise SessionReadinessError("ADK session creation was rejected. Check the loopback server and application.") from error
+    except URLError as error:
+        raise SessionReadinessError("The local ADK server is unavailable. Start it on 127.0.0.1:8080.") from error
+    except (OSError, ValueError) as error:
+        raise SessionReadinessError("ADK session creation did not return a usable response.") from error
+    session_id = created.get("id")
+    if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
+        raise SessionReadinessError("ADK session creation did not supply a valid session ID.")
+    if not _session_identity(created, session_id):
+        raise SessionReadinessError("The created ADK session has an unexpected application or user.")
+    try:
+        current = _request(f"{_SESSION_URL}/{session_id}")
+    except HTTPError as error:
+        if error.code == 404:
+            raise SessionReadinessError("The fresh ADK session was lost before invocation. Keep the same server running.") from error
+        raise SessionReadinessError("ADK session retrieval was rejected. Check the local server.") from error
+    except (OSError, ValueError) as error:
+        raise SessionReadinessError("Could not retrieve the fresh ADK session. Check the local server.") from error
+    if not _session_identity(current, session_id):
+        raise SessionReadinessError("The retrieved ADK session ID, application or user differs from the created session.")
+    if current.get("events") != []:
+        raise SessionReadinessError("The ADK session could not be verified as fresh. Start a new publication plan.")
+    return session_id
 
 
 def _recommend(repository: Path, report_dir: Path) -> None:
     """Run precisely one ADK review and retain its original filtered output."""
     cli = shutil.which("agents-cli", path=f"/usr/bin:/bin:/usr/local/bin:{Path.home() / '.local/bin'}")
     if not cli:
-        raise PublicationError("Google Agents CLI is required and was not found.")
-    session_id = _request(_SESSION_URL, create=True).get("id")
-    if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
-        raise PublicationError("Could not create a fresh local ADK session.")
+        raise SessionReadinessError("Google Agents CLI is required and was not found.")
+    session_id = _ready_session()
     print("Requesting one read-only ADK recommendation.", flush=True)
     log = report_dir / "review.log"
+    failure = None
+    status = 1
     try:
         with log.open("xb") as capture:
             response = subprocess.run(
-                [cli, "run", "--url", "http://127.0.0.1:8080", "--mode", "adk",
-                 "--app-name", "git_agent", "--session-id", session_id, "--",
+                [cli, "run", "--url", ADK_URL, "--mode", "adk",
+                 "--app-name", ADK_APP, "--session-id", session_id, "--",
                  f"publication\n{repository}"],
                 stdin=subprocess.DEVNULL, stdout=capture, stderr=subprocess.STDOUT,
+                env={**os.environ, "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
                 timeout=125, check=False,
             )
-    except subprocess.TimeoutExpired as error:
-        raise PublicationError("Read-only recommendation timed out. See the captured report.", 124) from error
-    with log.open("rb") as capture:
-        output = capture.read(2 * 1024 * 1024 + 1)
-    if len(output) > 2 * 1024 * 1024:
-        raise PublicationError("Recommendation exceeded its output limit.")
-    sys.stdout.flush()
-    sys.stdout.buffer.write(output)
-    sys.stdout.buffer.flush()
-    if response.returncode:
-        raise PublicationError("Read-only recommendation failed.", response.returncode)
-    session = _request(f"{_SESSION_URL}/{session_id}")
-    if session.get("id") != session_id or not completed_review(session, output.decode("utf-8")):
-        raise PublicationError("ADK did not deliver a verified inspection report.")
+        if response.returncode:
+            failure, status = "execution_error", response.returncode
+    except subprocess.TimeoutExpired:
+        failure, status = "timeout", 124
+    except KeyboardInterrupt:
+        failure, status = "interrupted", 130
+    except OSError:
+        failure = "execution_error"
+
+    transcript = None
+    try:
+        with log.open("rb") as capture:
+            output = capture.read(2 * 1024 * 1024 + 1)
+        if len(output) <= 2 * 1024 * 1024:
+            transcript = output.decode("utf-8")
+            sys.stdout.flush()
+            sys.stdout.buffer.write(output)
+            sys.stdout.buffer.flush()
+        else:
+            failure = failure or "verification_failed"
+    except (OSError, UnicodeError):
+        failure = failure or "execution_error"
+
+    if (failure == "execution_error" and transcript
+            and f"Session {session_id} was not found on the local server." in transcript):
+        failure = "session_lost"
+
+    # Use the final session verification request once, including on unsuccessful runs.
+    session = {}
+    try:
+        candidate = _request(f"{_SESSION_URL}/{session_id}")
+        if _session_identity(candidate, session_id):
+            session = candidate
+    except (OSError, ValueError):
+        pass
+    try:
+        verified = failure is None and transcript is not None and completed_review(session, transcript)
+    except (TypeError, AttributeError, KeyError):
+        verified = False
+    metadata = review_metadata(session, verified=verified, failure=failure)
+    with (report_dir / "metadata.json").open("x", encoding="utf-8") as capture:
+        json.dump(metadata, capture, indent=2)
+        capture.write("\n")
+    if not verified:
+        detail = FAILURES[metadata["failure_reason"]]
+        raise PublicationError(f"ADK did not deliver a verified inspection report. {detail}", status)
+
+
+def _pull_request(client: GitHub, repo: Path, destination: Destination, base: str) -> None:
+    """Show the exact PR plan and require a separate interactive approval."""
+    plan = make_pr_plan(client, repository_state(str(repo)), destination, base)
+    if isinstance(plan, PullRequest):
+        result = plan
+        print("Existing open pull request found.")
+    else:
+        print(f"PR repository: {plan.destination.slug}\nHead: {plan.head} ({plan.commit})\n"
+              f"Base: {plan.base} ({plan.base_commit})\nTitle: {plan.title}\n"
+              f"Description:\n{plan.body}\nType exactly: {plan.challenge}", flush=True)
+        result = execute_pr(client, plan, input("PR approval: "), interactive=sys.stdin.isatty())
+    print(f"Verified PR #{result.number}: {result.url} | {result.head} -> {result.base} | "
+          f"{result.status} | {result.commit}", flush=True)
+
+
+def _stopped(stage: str, inference: str, attempts: list[str]) -> None:
+    """Summarize safe checkpoints and distinguish a fresh plan from recovery."""
+    writes = "none" if not attempts else "attempted " + ", ".join(attempts)
+    print(f"Failed stage: {stage}. Inference: {inference}. Git publication writes: {writes}.",
+          file=sys.stderr, flush=True)
+    if attempts:
+        print("Check the completed steps and current state before using the applicable recovery command.",
+              file=sys.stderr, flush=True)
+    elif stage != "PR recovery":
+        print("After resolving the failure, start a fresh publication plan.", file=sys.stderr, flush=True)
 
 
 def main() -> int:
     """Run offline planning or require an interactive terminal for publication."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository")
-    parser.add_argument("--offline", action="store_true", help="Inspect local planning state without ADK or GitHub")
-    parser.add_argument("--push-only", action="store_true", help="Approve and push existing commits without staging")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--offline", action="store_true", help="Inspect local planning state without ADK or GitHub")
+    modes.add_argument("--push-only", action="store_true", help="Approve and push existing commits without staging")
+    modes.add_argument("--pr-only", action="store_true", help="Approve a PR for the already-published branch")
+    parser.add_argument("--pr", action="store_true", help="Plan a PR after verified feature publication")
+    parser.add_argument("--base", default="main", help="Protected base and PR target (default: main)")
+    parser.add_argument("--bootstrap-main", action="store_true", help="Allow explicitly approved initial main publication")
     parser.add_argument("--report-dir", type=Path)
     args = parser.parse_args()
+    if (args.pr and (args.offline or args.pr_only)
+            or args.bootstrap_main and (args.pr or args.pr_only or args.offline)):
+        parser.error("Incompatible publication options.")
+    stage = "local preflight"
+    inference = "not attempted"
+    attempts: list[str] = []
     try:
+        validate_branch(args.base)
         if not args.offline and not sys.stdin.isatty():
             raise PublicationError("Publication approval requires an interactive terminal.")
         state = repository_state(args.repository)
-        paths = _inventory(state)
+        paths, blocked = _inventory(state)
         if args.offline:
             configured = remote_config(state.repository, state.initialised)
             print(f"Next commit number: {next_number(state)}")
             print("Configured remote names: " + (", ".join(sorted(configured)) or "none"))
-            print("Offline planning only. No files, destination or write operations were approved.")
+            print("Offline planning only. Local inventory and numbering checked. Remote identity, ancestry, "
+                  "protection and service readiness require online preflight. Exact staging and approval depend on selection.")
             return 0
         if args.report_dir is None or args.report_dir.resolve().is_relative_to(state.repository):
             raise PublicationError("The report directory must be outside the target repository.")
+        if (args.pr or args.pr_only) and (state.branch in {"main", args.base} or not state.initialised):
+            raise PublicationError("Pull requests require an existing feature branch distinct from the base.")
         if not state.head and not paths:
             print("No changes. No initialisation, commit or push needed.")
             return 0
-        if not args.push_only:
-            _recommend(state.repository, args.report_dir)
+        stage = "destination preflight"
         remotes = remote_config(state.repository, state.initialised)
+        if args.pr_only and not remotes:
+            raise PublicationError("PR-only requires a configured GitHub remote.")
         if remotes:
             print("Configured remote names: " + ", ".join(sorted(remotes)))
             name = input("Enter the configured remote to publish to: ").strip()
@@ -445,24 +702,108 @@ def main() -> int:
         visibility = input("Visibility [private/public, default private]: ").strip() or "private"
         client = GitHub()
         destination = destination_for(client, state.repository, state.initialised, state.branch,
-                                      name, slug, visibility)
+                                      name, slug, visibility, base=args.base)
+        if args.pr_only:
+            stage = "PR recovery"
+            try:
+                _pull_request(client, state.repository, destination, args.base)
+            except (PublicationError, InspectionError, OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
+                _recovery(state.repository, "--pr-only", f"--base={args.base}")
+                raise
+            return 0
+        stage = "publication preflight"
+        _publication_policy(state, destination, args.base, args.bootstrap_main)
+        if args.push_only and not state.head:
+            raise PublicationError("Push-only recovery requires an existing commit.")
+        if args.pr and not destination.base_tip:
+            raise PublicationError("The approved remote PR base is missing. Choose an existing base.")
+        outgoing, _ = _outgoing(state, destination)
+        commit_candidates = bool(paths and not args.push_only)
+        if commit_candidates:
+            converted = conversion_blocks(state, [path for path in paths if path not in blocked])
+            for number, path in enumerate(paths, 1):
+                if path in converted:
+                    print(f"  {number}: {show_path(path, number)} [blocked: Git converts the approved bytes]")
+            blocked.update(converted)
+            if state.staged & blocked:
+                raise PublicationError("The index contains blocked content. Resolve it locally before replanning.")
+            if blocked == set(paths):
+                raise PublicationError("All changed paths are blocked. Review the inventory before replanning.")
+            next_number(state)
+            _identity(state.repository)
+        elif state.head:
+            if state.head == destination.tip and not destination.configure and (args.push_only or args.pr):
+                _verified_upstream(state.repository, destination, state.branch, state.head)
+            elif args.pr:
+                _require_pr_changes(state.repository, destination.base_tip, state.head)
+        if repository_state(str(state.repository)) != state:
+            raise PublicationError("Local repository changed during preflight. Start a fresh plan.")
+        print(f"Preflight verified remote ancestry and screened {len(outgoing)} outgoing commits. "
+              "Exact staged bytes and approval depend on the selection.", flush=True)
+        if commit_candidates:
+            if destination.create:
+                client._env()  # Validate existing gh credentials before recommending a bootstrap.
+            _remote_unchanged(client, state, destination, args.base)
+            stage = "ADK recommendation"
+            inference = "attempted or outcome uncertain"
+            _recommend(state.repository, args.report_dir)
+            inference = "verified"
+        stage = "final publication planning"
+        if repository_state(str(state.repository)) != state:
+            raise PublicationError("Local repository changed after preflight. Start a fresh plan.")
         selection = () if args.push_only or not paths else _read_selection(paths)
-        if not selection and not args.push_only and state.head == destination.tip:
+        if any(path in blocked for path in selection):
+            raise PublicationError("A selected path is blocked. Review the inventory and start a fresh plan.")
+        if not selection and not args.push_only and state.head == destination.tip and not args.pr:
             print("No files selected and no outgoing commit. No writes performed.")
             return 0
         description = input("Enter the reviewed commit description without numbering: ").strip() if selection else None
-        plan = make_plan(state, destination, selection, description, push_only=args.push_only)
+        plan = make_plan(state, destination, selection, description,
+                         push_only=args.push_only or (not selection and bool(state.head)),
+                         base=args.base, bootstrap=args.bootstrap_main, request_pr=args.pr)
+        _remote_unchanged(client, state, destination, args.base)
+        if args.pr and not plan.message and state.head != destination.tip and state.head:
+            _require_pr_changes(state.repository, destination.base_tip, state.head)
+        stage = "publication approval"
         _report_plan(plan)
-        execute(client, plan, input("Approval: "), interactive=sys.stdin.isatty())
+        approval = input("Approval: ")
+        if approval != plan.challenge or not sys.stdin.isatty():
+            raise PublicationError("Explicit interactive approval was not provided.")
+        stage = "publication execution"
+        commit = execute(client, plan, approval, interactive=True, write_attempts=attempts)
+        if args.pr and commit:
+            stage = "PR planning or execution"
+            published = replace(destination, configure=False, create=False, tip=commit, empty=False)
+            try:
+                if client.tip(published, args.base) != destination.base_tip:
+                    raise PublicationError("The approved base moved after publication. Replan the PR separately.")
+                _pull_request(client, state.repository, published, args.base)
+            except (PublicationError, InspectionError, OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
+                print(f"Branch publication verified at {commit}. PR step did not complete.", flush=True)
+                _recovery(state.repository, "--pr-only", f"--base={args.base}")
+                raise
     except PublicationError as error:
+        if isinstance(error, SessionReadinessError):
+            inference = "not attempted"
         print(f"Publication stopped: {error}", file=sys.stderr, flush=True)
+        _stopped(stage, inference, attempts)
         return error.status if 0 < error.status <= 255 else 1
-    except (InspectionError, OSError, ValueError, RuntimeError, EOFError):
+    except UnsupportedGitConfig as error:
+        print(f"Publication stopped: {error} ({error.key_label}).", file=sys.stderr, flush=True)
+        _stopped(stage, inference, attempts)
+        return 1
+    except InspectionError as error:
+        print(f"Publication stopped: {error}.", file=sys.stderr, flush=True)
+        _stopped(stage, inference, attempts)
+        return 1
+    except (OSError, ValueError, RuntimeError, EOFError):
         print("Publication stopped: a prerequisite or bounded safety check failed. "
               "Review completed steps and current Git state before recovery.", file=sys.stderr, flush=True)
+        _stopped(stage, inference, attempts)
         return 1
     except KeyboardInterrupt:
         print("Publication interrupted. Inspect current Git state before recovery.", file=sys.stderr, flush=True)
+        _stopped(stage, inference, attempts)
         return 130
     return 0
 

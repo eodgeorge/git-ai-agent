@@ -33,6 +33,7 @@ text
 
 # Local configuration and runtime artifacts
 repositories.local.json
+/git_agent/.adk/
 .google-agents-cli/
 .coverage
 *.tmp

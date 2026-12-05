@@ -68,7 +68,7 @@ The complete local suite passed all 15 tests in 11.267 seconds with exit status 
 Stop any existing foreground server with **Ctrl+C** so the next run loads the updated application. From the project root, use the existing locked environment and local `.env`.
 
 ```bash
-uv run --no-sync --env-file .env adk api_server --host 127.0.0.1 --port 8080 --max_llm_calls 2 .
+uv run --no-sync --env-file .env adk api_server --host 127.0.0.1 --port 8080 --max_llm_calls 2 --session_service_uri memory:// .
 ```
 
 Stop the foreground server with **Ctrl+C**. Run this once in a second terminal for live acceptance.
@@ -88,3 +88,18 @@ The publication sequence, commands, approval boundaries, limits and push-only re
 The complete suite passed all 25 tests in 14.059 seconds with exit status `0`. It includes the original read-only acceptance checks and publication tests with temporary worktrees, bare remotes, mocked Gemini and GitHub CLI responses. Shell syntax and whitespace checks passed.
 
 Offline planning against the authorised Kubernetes repository completed in 2.743 seconds with status `0`. The repository was already initialised on `main` without commits or remotes. The plan inventoried all 29 changed paths, with 16 eligible and 13 flagged for manual review. The next number was 1. The before-and-after fingerprints matched. Real publication remains manual.
+
+## Feature branch and PR acceptance
+
+Run these commands from the Git AI Agent project root during operator acceptance. Confirm the existing checkout is on the expected branch before proceeding. Use the configured `origin` and enter the repository's actual visibility at the prompt. Start the loopback ADK server shown above for the publication run with pending changes.
+
+```bash
+REPOSITORY=/mnt/c/Users/HP/Desktop/motivalogic/github/ai-agent-workspc/k8s-ai-agent
+bash scripts/publish.sh "$REPOSITORY" --offline
+test "$(git -C "$REPOSITORY" symbolic-ref --quiet HEAD)" = refs/heads/ai-proj/live-kubernetes-integration &&
+  bash scripts/publish.sh "$REPOSITORY" --pr --base=main
+```
+
+Review the file selection and outgoing commits locally, including the dynamically numbered commit message. Approve the publication challenge, then inspect the exact PR payload and separately approve it. Check the verified upstream and open PR metadata in `/tmp/git-ai-publication.*/execution.log`. ADK review output, when used, is in `review.log` in the same private directory. Review and merge manually in GitHub. If a step fails, use the applicable recovery command in the [publication plan](publication_plan.md).
+
+Local feature validation started from a clean `ai-proj/branch-pr-management` checkout. The baseline passed 25 tests. After implementation, `.venv/bin/python -m unittest discover -s tests -v` passed 33 tests with status `0`. `bash -n scripts/publish.sh`, `bash -n scripts/acceptance.sh` and `git diff --check` also returned `0`. Feature publication and PR recovery used disposable Git repositories and mocked GitHub API responses. Live Kubernetes acceptance remains an operator step.

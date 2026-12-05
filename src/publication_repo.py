@@ -1,7 +1,9 @@
 """Bounded local repository state and content checks for publication."""
 
+import ast
+from bisect import bisect_right
 from dataclasses import dataclass
-from hashlib import sha256
+from hashlib import new as new_hash, sha256
 import json
 import os
 from pathlib import Path
@@ -32,10 +34,12 @@ _HARD = re.compile(
     r"\b(?:Bearer|Basic)\s+[\w+/=.-]{8,}|://[^\s/@:]+:[^\s/@]+@",
     re.IGNORECASE,
 )
+_CREDENTIAL_NAME = r"(?:[\w-]*[_-])?(?:password|passwd|token|secret|api[_-]?key|private[_-]?key|client[_-]?secret|auth)"
+_CREDENTIAL_KEY = re.compile(_CREDENTIAL_NAME, re.IGNORECASE)
+_LOOKUP_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 _ASSIGNMENT = re.compile(
-    r"""(?im)(?:^|(?<=[{,]))[ \t]*(?:export\s+)?["']?(?:[\w-]*[_-])?"""
-    r"""(?:password|passwd|token|secret|api[_-]?key|private[_-]?key|client[_-]?secret|auth)"""
-    r"""["']?[ \t]*[:=][ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[^,\r\n]*)"""
+    r"""(?im)(?:^|(?<=[{,]))[ \t]*(?:export\s+)?(?P<key>["']?"""
+    + _CREDENTIAL_NAME + r"""["']?)[ \t]*[:=][ \t]*(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|[^,\r\n]*)"""
 )
 _PLACEHOLDER = re.compile(
     r"""(?i)(?:\s*|\$\{[A-Z_][A-Z_0-9]*\}|"""
@@ -45,7 +49,7 @@ _PLACEHOLDER = re.compile(
 _LOCAL_ONLY = {"repositories.local.json", "application_default_credentials.json"}
 _GIT_BASE = (
     GIT, "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null",
-    "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+    "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.commitGraph=false",
     "-c", "core.attributesFile=/dev/null", "-c", "commit.gpgsign=false",
     "-c", "core.autocrlf=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
 )
@@ -70,7 +74,10 @@ def git_read(repo: Path, args: tuple[str, ...], limit: int = 2 * 1024 * 1024) ->
     return _read_process([*_GIT_BASE, "--no-replace-objects", "-C", str(repo), *args], limit, 5)
 
 
-def git_write(repo: Path, args: tuple[str, ...], env: dict[str, str] | None = None) -> None:
+def git_write(
+    repo: Path, args: tuple[str, ...], env: dict[str, str] | None = None, *,
+    hooks: Path | None = None,
+) -> None:
     """Run one explicit approved write without hooks or ambient Git configuration."""
     match args:
         case ("init", "--template=", "--initial-branch=main"):
@@ -80,7 +87,7 @@ def git_write(repo: Path, args: tuple[str, ...], env: dict[str, str] | None = No
                 raise PublicationError("Invalid remote name.")
             if not re.fullmatch(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\.git", url):
                 raise PublicationError("Invalid remote URL.")
-        case ("add", "--", *paths) if paths:
+        case ("add", "--", *paths) | ("update-index", "--force-remove", "--", *paths) if paths:
             for path in paths:
                 _parts(path)
         case ("commit", "--no-gpg-sign", "-m", message) if _SEQUENCE.fullmatch(message):
@@ -94,9 +101,12 @@ def git_write(repo: Path, args: tuple[str, ...], env: dict[str, str] | None = No
             validate_branch(source.removeprefix("refs/heads/"))
         case _:
             raise PublicationError("Unsupported publication Git command.")
+    if hooks is not None and args[0] != "push":
+        raise PublicationError("Only the publication push can use the verification hook.")
+    override = ("-c", f"core.hooksPath={hooks}") if hooks else ()
     try:
         result = subprocess.run(
-            [*_GIT_BASE, "--no-replace-objects", "-C", str(repo), *args], env=env or _PUBLICATION_ENV,
+            [*_GIT_BASE, *override, "--no-replace-objects", "-C", str(repo), *args], env=env or _PUBLICATION_ENV,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=30, check=False,
         )
@@ -108,7 +118,7 @@ def git_write(repo: Path, args: tuple[str, ...], env: dict[str, str] | None = No
 
 def validate_branch(branch: str) -> str:
     """Accept a conservative branch syntax for explicit fully qualified refs."""
-    if (not _BRANCH.fullmatch(branch) or ".." in branch or branch.endswith((".", "/"))
+    if (not _BRANCH.fullmatch(branch) or _HARD.search(branch) or ".." in branch or branch.endswith((".", "/"))
             or any(not part or part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))):
         raise PublicationError("Unsupported branch name or detached HEAD.")
     return branch
@@ -119,6 +129,121 @@ def oid(value: str) -> str:
     if not _OID.fullmatch(value):
         raise PublicationError("Invalid Git object ID.")
     return value
+
+
+def _lookup_key(node: ast.expr) -> bool:
+    """Recognize an identifier used as a mapping or environment selector."""
+    return (isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and bool(_LOOKUP_KEY.fullmatch(node.value)) and not has_secret(node.value))
+
+
+def _token_command(node: ast.Call) -> bool:
+    """Recognize a bounded Kubernetes TokenRequest command argument pattern."""
+    if not (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "subprocess" and node.func.attr == "check_output"
+            and len(node.args) == 1 and isinstance(node.args[0], ast.List)):
+        return False
+    match node.args[0].elts:
+        case [ast.Starred(value=ast.Name()), ast.Constant(value="create"), ast.Constant(value="token"),
+              ast.Name(), ast.Constant(value=str(flag))]:
+            return bool(re.fullmatch(r"--duration=[0-9]+[smh]", flag))
+        case _:
+            return False
+
+
+def _runtime_value(node: ast.expr) -> bool:
+    """Accept references and narrowly understood runtime expressions without embedded secrets."""
+    match node:
+        case ast.Name():
+            return True
+        case ast.Attribute(value=value):
+            return _runtime_value(value)
+        case ast.Constant(value=value):
+            return value is None or type(value) is bool or (
+                isinstance(value, str) and bool(_PLACEHOLDER.fullmatch(value)))
+        case ast.Subscript(value=value, slice=index):
+            return _runtime_value(value) and (
+                _lookup_key(index) or isinstance(index, ast.Constant) and type(index.value) is int
+                or isinstance(index, ast.Name))
+        case ast.Compare(left=left, comparators=items):
+            return all(_runtime_value(item) for item in (left, *items))
+        case ast.Call(func=func, args=args, keywords=keywords):
+            if not isinstance(func, (ast.Name, ast.Attribute)) or not _runtime_value(func):
+                return False
+            lookup = (
+                isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                and (func.value.id == "os" and func.attr == "getenv"
+                     or func.value.id in {"config", "settings", "environ"} and func.attr == "get")
+                or isinstance(func, ast.Attribute) and func.attr == "get"
+                and isinstance(func.value, ast.Attribute) and func.value.attr == "environ"
+                and isinstance(func.value.value, ast.Name) and func.value.value.id == "os"
+            )
+            if lookup and args and _lookup_key(args[0]):
+                args = args[1:]
+            elif _token_command(node):
+                return all(item.arg and (
+                    _runtime_value(item.value)
+                    or item.arg == "timeout" and isinstance(item.value, ast.Constant)
+                    and type(item.value.value) is int
+                ) for item in keywords)
+            return all(_runtime_value(arg) for arg in args) and all(
+                item.arg and _runtime_value(item.value) for item in keywords)
+        case _:
+            return False
+
+
+def _python_credential_positions(text: str) -> tuple[set[tuple[int, int]], tuple[int, str] | None]:
+    """Find proven Python credential bindings and block literal or ambiguous values."""
+    try:
+        tree = ast.parse(text)
+        safe: set[tuple[int, int]] = set()
+
+        def binding(key: ast.AST, name: str, value: ast.expr | None) -> tuple[int, str] | None:
+            if not _CREDENTIAL_KEY.fullmatch(name):
+                return None
+            if value is not None and not _runtime_value(value):
+                return key.lineno, "Non-placeholder or ambiguous Python credential value"
+            safe.add((key.lineno, key.col_offset))
+            return None
+
+        for node in ast.walk(tree):
+            pairs: list[tuple[ast.AST, str, ast.expr | None]] = []
+            match node:
+                case ast.Constant(value=value) if isinstance(value, (str, bytes)):
+                    decoded = value if isinstance(value, str) else value.decode("utf-8", "replace")
+                    if _HARD.search(decoded):
+                        return safe, (node.lineno, "Credential signature in Python literal")
+                case ast.Assign(targets=targets, value=value):
+                    pairs.extend((key, key.id if isinstance(key, ast.Name) else key.attr, value)
+                                 for key in targets if isinstance(key, (ast.Name, ast.Attribute)))
+                case ast.AnnAssign(target=ast.Name(id=name) as key, value=value):
+                    pairs.append((key, name, value))
+                case ast.Dict(keys=keys, values=values):
+                    pairs.extend((key, key.value, value) for key, value in zip(keys, values)
+                                 if isinstance(key, ast.Constant) and isinstance(key.value, str))
+                case ast.keyword(arg=str(name), value=value):
+                    pairs.append((node, name, value))
+                case ast.arguments(posonlyargs=posonly, args=args, defaults=defaults,
+                                   kwonlyargs=kwonly, kw_defaults=kwdefaults):
+                    positional = posonly + args
+                    positional_defaults = [None] * (len(positional) - len(defaults)) + defaults
+                    pairs.extend((key, key.arg, value) for key, value in
+                                 zip(positional + kwonly, positional_defaults + kwdefaults))
+                case ast.Compare(left=ast.Name(id=name) as key) if _runtime_value(node):
+                    pairs.append((key, name, None))
+            for key, name, value in pairs:
+                if finding := binding(key, name, value):
+                    return safe, finding
+        return safe, None
+    except SyntaxError as error:
+        return set(), (error.lineno or 1, "Malformed Python source cannot be screened")
+    except (ValueError, RecursionError):
+        return set(), (1, "Python source exceeds screening limits")
+
+
+def _line_at(text: str, position: int) -> int:
+    """Return a one-based source line without rendering the source."""
+    return text.count("\n", 0, position) + 1
 
 
 def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
@@ -139,14 +264,31 @@ def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
         text = raw.decode("utf-8")
     except UnicodeError:
         return "blocked", "Binary or non-UTF-8 content cannot be screened"
-    if _HARD.search(path) or _HARD.search(text):
-        return "blocked", "Credential signature"
-    if (re.search(r"(?mi)^\s*kind\s*:\s*Secret\s*$", text)
-            and re.search(r"(?mi)^\s*(?:data|stringData)\s*:", text)):
-        return "blocked", "Kubernetes Secret data manifest"
-    assignments = [match.group(1).strip().strip("\"' ,;") for match in _ASSIGNMENT.finditer(text)]
-    if any(not _PLACEHOLDER.fullmatch(value) for value in assignments):
-        return "blocked", "Non-placeholder credential assignment"
+    if _HARD.search(path):
+        return "blocked", "Credential signature in path"
+    if signature := _HARD.search(text):
+        return "blocked", f"Credential signature at line {_line_at(text, signature.start())}"
+    if (manifest := re.search(r"(?mi)^[ \t]*kind[^\S\n]*:[^\S\n]*Secret[^\S\n]*$", text)) and re.search(
+        r"(?mi)^\s*(?:data|stringData)\s*:", text
+    ):
+        return "blocked", f"Kubernetes Secret data manifest at line {_line_at(text, manifest.start())}"
+    positions, python_finding = _python_credential_positions(text) if name.endswith(".py") else (set(), None)
+    if python_finding:
+        line, reason = python_finding
+        return "blocked", f"{reason} at line {line}"
+    assignments = list(_ASSIGNMENT.finditer(text))
+    line_starts = [0, *(end.end() for end in re.finditer("\n", text))] if positions and assignments else []
+    runtime_line = None
+    for match in assignments:
+        if _PLACEHOLDER.fullmatch(match["value"].strip().strip("\"' ,;")):
+            continue
+        offset = match.start("key")
+        if not line_starts:
+            return "blocked", f"Non-placeholder credential assignment at line {_line_at(text, offset)}"
+        line = bisect_right(line_starts, offset)
+        if (line, len(text[line_starts[line - 1]:offset].encode("utf-8"))) not in positions:
+            return "blocked", f"Non-placeholder credential assignment at line {line}"
+        runtime_line = runtime_line or line
     if not path.isprintable():
         return "blocked", "Unsafe filename"
     # Template placeholders have already received the stricter assignment check.
@@ -156,6 +298,8 @@ def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
             remaining = _ASSIGNMENT.sub("", text)
             if not has_secret(remaining):
                 return None
+        if runtime_line and reason and reason.startswith("Possible secret"):
+            return "review", f"Possible secret; Python credential handling at line {runtime_line}. Review locally."
         return "review", reason or "Filename withheld by local filtering"
     return None
 
@@ -193,6 +337,7 @@ class RepositoryState:
     index: tuple
     changes: dict[str, str]
     staged: frozenset[str]
+    upstream: tuple[tuple[str, str], ...] = ()
 
 
 def repository_state(repository: str) -> RepositoryState:
@@ -213,7 +358,13 @@ def repository_state(repository: str) -> RepositoryState:
     _verify_metadata(repo, end)
     if any(os.path.lexists(repo / ".git" / path) for path in ("shallow", "info/grafts")):
         raise PublicationError("Shallow or grafted history cannot be published by this workflow.")
-    branch = validate_branch(git_read(repo, ("symbolic-ref", "--quiet", "--short", "HEAD"), 512).decode().strip())
+    try:
+        ref = git_read(repo, ("symbolic-ref", "--quiet", "HEAD"), 512).decode().strip()
+    except InspectionError as error:
+        raise PublicationError("Publication requires an attached local branch.") from error
+    if not ref.startswith("refs/heads/"):
+        raise PublicationError("Publication requires an attached local branch.")
+    branch = validate_branch(ref.removeprefix("refs/heads/"))
     for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
         if os.path.lexists(repo / ".git" / name):
             raise PublicationError("Finish the in-progress Git operation before publication.")
@@ -235,7 +386,11 @@ def repository_state(repository: str) -> RepositoryState:
         changes[path] = status
     staged = frozenset(path for path, status in changes.items() if status[0] not in " ?")
     index, _ = _file_state(repo / ".git", "index", end, MAX_HISTORY_BYTES)
-    return RepositoryState(repo, True, branch, head, fingerprint(repository), index, changes, staged)
+    keys = {f"branch.{branch}.{key}".encode() for key in ("remote", "merge", "pushremote")}
+    upstream = tuple((key.decode().rpartition(".")[2], value.decode())
+                     for record in _git(repo, "config", deadline=end).split(b"\0")
+                     for key, _, value in (record.partition(b"\n"),) if key in keys)
+    return RepositoryState(repo, True, branch, head, fingerprint(repository), index, changes, staged, upstream)
 
 
 def inspection_for_publication(repository: str) -> dict:
@@ -291,6 +446,36 @@ def changed_file(state: RepositoryState, path: str) -> tuple[str | None, tuple[s
     except (OSError, InspectionError):
         return None, ("blocked", "File is oversized, unsafe or inaccessible")
     return sha256(raw).hexdigest(), publication_risk(path, raw)
+
+
+def conversion_blocks(state: RepositoryState, paths: list[str]) -> set[str]:
+    """Check Git's clean conversions without changing the index or writing objects."""
+    if not state.initialised or not paths:
+        return set()
+    algorithm = git_read(state.repository, ("rev-parse", "--show-object-format"), 32).decode().strip()
+    if algorithm not in {"sha1", "sha256"}:
+        raise PublicationError("Git object format could not be verified.")
+    blocked = set()
+    end = monotonic() + 25
+    for path in paths:
+        if monotonic() >= end:
+            raise PublicationError("Read-only staging preflight reached its deadline.")
+        try:
+            raw = _worktree_file(state.repository, path, read=True, size_limit=MAX_CONTENT)
+        except FileNotFoundError:
+            if "D" in state.changes[path]:
+                continue
+            raise PublicationError("A candidate disappeared during staging preflight.")
+        expected = new_hash(algorithm, f"blob {len(raw)}\0".encode() + raw).hexdigest()
+        # Without -w, hash-object applies Git attributes and computes the ID only.
+        actual = _read_process(
+            [*_GIT_BASE, "--no-replace-objects", "-C", str(state.repository),
+             "hash-object", f"--path={path}", "--stdin"],
+            128, min(5, end - monotonic()), input_data=raw,
+        ).decode().strip()
+        if actual != expected:
+            blocked.add(path)
+    return blocked
 
 
 def show_path(path: str, number: int) -> str:

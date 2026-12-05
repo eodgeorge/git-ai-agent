@@ -15,7 +15,7 @@ from typing import BinaryIO
 from time import monotonic
 from typing import Any
 
-from .security import filtered_text, path_finding, safe_label
+from .security import filtered_text, has_secret, path_finding, safe_label
 
 LOGGER = logging.getLogger(__name__)
 CONFIG = Path(__file__).resolve().parents[1] / "repositories.local.json"
@@ -42,6 +42,8 @@ _CONFIG_KEY = re.compile(
     rb"user\.(?:name|email|signingkey)|init\.defaultbranch|"
     rb"commit\.gpgsign|pull\.(?:rebase|ff)|push\.default|receive\.denynonfastforwards)"
 )
+_VSCODE_MERGE_BASE = re.compile(rb"branch\.(.+)\.vscode-merge-base")
+_UNSAFE_REF_BYTES = re.compile(rb"[\x00-\x20\x7f~^:?*\[\\]")
 _COMMANDS = {
     "root": ("rev-parse", "--show-toplevel"),
     "status": ("status", "--porcelain=v1", "-z", "--branch", "--no-ahead-behind",
@@ -57,6 +59,36 @@ _COMMANDS = {
 
 class InspectionError(Exception):
     """An inspection failure with a safe diagnostic for the caller."""
+
+
+class UnsupportedGitConfig(InspectionError):
+    """Expose a bounded key label to local operators and keep inspection errors generic."""
+
+    def __init__(self, key: bytes) -> None:
+        super().__init__("Repository has unsupported Git configuration")
+        self.key_label = "[withheld key]"
+        if re.fullmatch(rb"[A-Za-z0-9_./-]{1,96}", key):
+            label = key.decode("ascii")
+            if not has_secret(label):
+                self.key_label = label
+
+
+def _vscode_merge_base_key(key: bytes) -> bool:
+    """Accept the exact editor metadata key for a literal valid Git branch name."""
+    match = _VSCODE_MERGE_BASE.fullmatch(key)
+    if not match:
+        return False
+    branch = match[1]
+    return (
+        branch not in {b"@", b"HEAD"}
+        and not branch.startswith(b"-")
+        and not branch.endswith(b".")
+        and b".." not in branch
+        and b"@{" not in branch
+        and not _UNSAFE_REF_BYTES.search(branch)
+        and all(part and not part.startswith(b".") and not part.endswith(b".lock")
+                for part in branch.split(b"/"))
+    )
 
 
 def _canonical_path(value: str) -> Path:
@@ -117,11 +149,11 @@ def _read_process(
 
 
 def _read_git_pipe(argv: list[str], limit: int, deadline: float, stdin: BinaryIO | int,
-                   *, allow_no_matches: bool = False) -> bytes:
+                   *, allow_no_matches: bool = False, env: dict[str, str] | None = None) -> bytes:
     """Drain Git's bounded stdout without risking a duplex pipe deadlock."""
     output = bytearray()
     with subprocess.Popen(
-        argv, cwd="/", env=_GIT_ENV, stdin=stdin,
+        argv, cwd="/", env=_GIT_ENV if env is None else env, stdin=stdin,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as process:
         try:
@@ -222,8 +254,10 @@ def _verify_metadata(repo: Path, deadline: float) -> None:
                 elif not entry.is_file(follow_symlinks=False):
                     raise InspectionError("Symlink or special file in Git metadata")
     for record in _git(repo, "config", deadline=deadline).split(b"\0"):
-        if record and not _CONFIG_KEY.fullmatch(record.partition(b"\n")[0]):
-            raise InspectionError("Repository has unsupported Git configuration")
+        key = record.partition(b"\n")[0]
+        # Git does not interpret vscode-merge-base. Leave its opaque value to VS Code.
+        if record and not (_CONFIG_KEY.fullmatch(key) or _vscode_merge_base_key(key)):
+            raise UnsupportedGitConfig(key)
     root = _git(repo, "root", deadline=deadline)
     if root != os.fsencode(repo) + b"\n":
         raise InspectionError("Requested directory is not the Git root")
