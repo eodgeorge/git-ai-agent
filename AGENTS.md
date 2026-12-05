@@ -8,3 +8,5 @@
 - Preserve Git-aware pruning before descending into ignored directories. Check tracked ancestors inside pruned directories and keep Git status untracked traversal disabled.
 - Leave live acceptance to the operator. Human review is required before any Git write or publication.
 - Keep publication in the separate deterministic CLI. Bind interactive approval to local and remote state, screen selected files and outgoing history, and use temporary repositories and mocked transports for write tests.
+- Require separate fingerprinted approval for PR creation. Verify same-repository head and base refs and check for an existing open PR before submitting. Keep PR-only recovery free of Git writes and inference, and leave review and merge to the operator.
+- Protect main, the designated base, and protected or default GitHub branches across publication and recovery. Main bootstrap requires explicit approval and an absent remote main ref.

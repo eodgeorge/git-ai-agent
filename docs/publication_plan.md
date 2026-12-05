@@ -4,22 +4,48 @@ The read-only acceptance workflow remains available through `scripts/acceptance.
 
 ## Run and review
 
-Start the existing ADK server on loopback.
+Stop any running ADK server with Ctrl+C. Restart on loopback with in-memory ADK sessions. Keep the server running until the publication CLI verifies its session.
 
 ```bash
-uv run --no-sync --env-file .env adk api_server --host 127.0.0.1 --port 8080 --max_llm_calls 2 .
+uv run --no-sync --env-file .env adk api_server --host 127.0.0.1 --port 8080 \
+  --max_llm_calls 2 --session_service_uri memory:// .
 ```
 
-From a second terminal, set `REPOSITORY` to an authorised absolute project path.
+From a second terminal in the Git AI Agent project root, use the exact canonical path in the local allowlist. The acceptance target in this workspace is shown below.
 
 ```bash
-bash scripts/publish.sh "$REPOSITORY" --offline
-bash scripts/publish.sh "$REPOSITORY"
+REPOSITORY=/mnt/c/Users/HP/Desktop/motivalogic/github/ai-agent-workspc/git-ai-agent
+UV_NO_CACHE=1 bash scripts/publish.sh "$REPOSITORY" --offline
+test "$(git -C "$REPOSITORY" symbolic-ref --quiet HEAD)" = refs/heads/ai-proj/branch-pr-management &&
+  UV_NO_CACHE=1 bash scripts/publish.sh "$REPOSITORY" --pr --base=main
 ```
 
-Offline planning checks local state and reports candidate paths, findings, existing remote names and the next commit number. It uses neither Gemini nor GitHub. Interactive publication obtains one bounded ADK recommendation with autonomous tool selection and a final report. Gemini receives filtered evidence. The operator chooses exact file numbers and enters or edits the recommended commit description locally. Python calculates `ai-proj:<next-number>-<description>` from the highest matching subject in the current branch's reachable history.
+For Git AI Agent self-publication select the configured `origin` and enter `public` at the visibility prompt. Offline planning reports local branch, HEAD, upstream configuration, inventory, findings, remote names and next commit number. It makes no service calls or writes. It cannot verify remote ancestry, protection, service readiness or the final file selection.
 
-For an uninitialised project, local inventory uses disposable Git metadata outside the project to apply ignore rules. Nested Git metadata in relevant paths and enclosing repositories are rejected. A plan can initialise the project on `main`. An existing repository, including an unborn branch, retains its existing initialisation and branch.
+Online preflight checks authorisation, metadata, local fingerprint, index and inventory, Git identity and numbering when a commit is possible, canonical HTTPS destination, existing gh authentication, visibility, protection, remote refs, outgoing history and the remote base for PR mode. A read-only Git hash check detects byte conversions on candidates in an initialised worktree. Blocked files stay visible and cannot be selected. An ineligible staged path stops a new-commit plan before inference. Publication asks for one bounded ADK recommendation only after these checks, then validates the operator's exact selection and proposed description. Python calculates `ai-proj:<next-number>-<description>` from the highest matching subject in the current branch's reachable history.
+
+For an uninitialised project, local inventory uses disposable Git metadata outside the project to apply ignore rules. Nested Git metadata in relevant paths and enclosing repositories are rejected. For initial repository publication, run `bash scripts/publish.sh "$REPOSITORY" --bootstrap-main`. The explicit bootstrap mode allows an approved publication on `main` only when the destination advertises no refs. A plan can initialise a project on `main` when Git metadata is absent. Existing repositories retain their current branch.
+
+## Recommendation completion and local evidence
+
+The original publication attempt inspected all 26 changes and stopped before selection when its final recommendation could not be verified. The first call reported STOP. The second call's original completion reason was lost when the failure response replaced it.
+
+| Model call | Prompt | Candidate output | Thinking | Total |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 250 | 10 | 55 | 315 |
+| 2 | 6418 | 103 | 1941 | 8462 |
+
+The second call used 2044 candidate and thinking tokens against a 2048-token allowance, approximately 99.8%. Output exhaustion is strongly supported. The missing finish reason leaves the cause unconfirmed. The original evidence remains in `/tmp/git-ai-publication.U7cm1I07/`.
+
+The reviewer uses `gemini-3.8-flash` with LOW thinking, up to 4096 output tokens and the model's default temperature. It requests a grouped recommendation of roughly 300–500 words when the evidence warrants it. It uses at most two model calls, one authorised read-only inspection, one attempt per model call, a 45-second SDK timeout and the existing 125-second CLI timeout. It performs no retries or continuations.
+
+Before invoking Agents CLI, publication creates and retrieves a fresh session on the same loopback server and validates the app, the installed CLI's fixed user and the session ID. A lost or mismatched session stops the attempt. Keep the server running through final verification. The CLI submits at most one recommendation request.
+
+The session marks completion only after successful inspection and a visible assembled report with STOP and no errors, interruption or additional tool calls. Partial chunks remain unverified. Publication checks the session marker and the recorded report text before file selection. Failures distinguish output limits, missing or invalid termination, interruption, empty output, unexpected calls, inspection failures and execution errors.
+
+The private publication directory keeps the existing `execution.log` and `review.log` plus `metadata.json` for attempted recommendations. The metadata records configured limits, actual call count and tool names when available, per-call original finish reasons, inspection and verification status, safe failure reason, and prompt, candidate output, thinking and total token counts. Candidate output can include tool calls. Unavailable fields and incomplete aggregates are null. The CLI verifies the final session over loopback and stores only safe usage and completion metadata.
+
+Lifecycle regression validation uses temporary repositories, bare remotes and mocked service responses. It covers a new branch based on verified remote main, intermediate sensitive commits, remote and local drift, session readiness, separate approvals and uncertain write recovery. The self-publication replay uses the corrected baseline and copies of all pending implementation files. It verifies that main stays unchanged and the runtime database and unselected content stay outside the committed tree. The 46-test baseline and 52-test final suite, Python compilation, both shell syntax checks and `git diff --check` returned `0`. The exact-path offline check found 17 pending files and zero blocked findings. Live acceptance remains an operator step.
 
 ## Approval and execution
 
@@ -27,20 +53,40 @@ The CLI presents branch, HEAD, state fingerprint, staged and unstaged status, co
 
 Choose a configured remote or type the intended GitHub owner/name or HTTPS URL. Private is the default. Public visibility requires typing it and approving the resulting plan. Existing destinations are inspected through their effective push URLs. The CLI never replaces an existing remote. It can create an empty GitHub repository using existing `gh` authentication and configure the approved remote. GitHub credentials stay outside the model and captured reports.
 
-Type `REVIEWED` after checking all selected and restricted material. Then type the full `PUBLISH <digest>` challenge in the interactive terminal. The challenge binds repository, branch, HEAD, index, worktree fingerprint, selected files and bytes, exclusions implied by the inventory, Git identity, commit message, outgoing commit IDs, destination, visibility, and remote branch tip. A local or remote change invalidates the approval. Keep the project idle throughout the run.
+Type `REVIEWED` after checking all selected and restricted material. Then type the full `PUBLISH <digest>` challenge in the interactive terminal. The challenge binds repository, branch, HEAD, index, worktree fingerprint, selected files and bytes, exclusions implied by the inventory, Git identity, commit message, outgoing commit IDs, destination, visibility, empty state, and verified feature and base tips. A local or remote change invalidates the approval. Keep the project idle throughout the run.
 
-After approval, deterministic Python performs only the required writes. It initialises the project if needed, creates or configures the approved remote if needed, stages explicit literal paths, verifies index paths and blob bytes, commits, rechecks the destination and pushes the branch without force. It verifies the local commit, branch, upstream, remote tip, visibility and remaining worktree changes. It disables hooks, signing overrides and external Git helpers. It uses the existing Git author identity. Unrelated staged files must be resolved separately before a commit. Unchanged repositories with no outgoing commits need no new commit.
+For feature publication, use an existing local feature branch. The remote may already host the base and other refs. First publication establishes upstream tracking. Later runs accept an existing feature tip only when it is a locally available ancestor of the branch. Mismatched tracking, detached HEAD, and direct writes to `main`, the designated `--base`, or a protected/default GitHub branch stop the run. These rules also apply to push-only plans.
+
+A missing feature ref does not establish an empty repository. The CLI reads a bounded ref advertisement from the approved destination. A genuinely empty remote requires full history screening. A new feature on a nonempty remote requires a verified base with locally available common ancestry. Updating a feature requires the remote feature tip to be an ancestor of local HEAD. The outgoing range excludes commits reachable from the verified base and feature tips. For every outgoing commit, the CLI checks its metadata and content introduced relative to its first parent, including intermediate commits whose sensitive paths were later removed. Missing objects, unrelated history or remote divergence stop the plan. Obtain the required refs separately and replan when ancestry is unavailable.
+
+The rejected baseline on the earlier self-publication attempt was already reachable from remote main. Its flagged Python expression read and validated a runtime value from gh. It contained no embedded credential. The scanner rules remain in force for newly introduced content. Review independently identified sensitive material in already-published history before continuing.
+
+After approval, deterministic Python performs the required writes. It initialises the project if needed, creates or configures the approved remote if needed, stages explicit literal paths, verifies index paths and blob bytes, commits, rechecks the destination and pushes the branch without force. It verifies the local commit, branch, upstream, remote tip, visibility and remaining worktree changes. PR mode checks the committed tree against its PR merge base before push and rechecks the approved base before PR planning. It disables repository hooks, signing overrides and external Git helpers. A temporary publication-owned pre-push check verifies the advertised URL and the old and new object IDs. Git applies its ordinary non-force update rules. It uses the existing Git author identity. Unrelated staged files must be resolved separately before a commit. Unchanged repositories with no outgoing commits need no new commit.
+
+The server uses in-memory sessions. Legacy files under `git_agent/.adk/` are ignored once untracked. A previously tracked database still appears in the plan when changed. Preserve a private, verified copy before preparing a deletion. An approved deletion removes the path from the new commit. Historical copies remain reachable, and the outgoing-history check can block first publication of a branch whose ancestry includes the database. Resolve any historical exposure with the repository operator before publishing.
 
 Original ADK output and execution output are captured in a private directory under `/tmp/git-ai-publication.*`, outside the target repository. Output is retained to diagnose failure and the wrapper propagates the failing status. Human approval is required for Git writes independently of the ADK report.
 
+## Pull request approval
+
+Use `--pr` to plan a pull request after a verified feature push. The base defaults to `main`. The CLI confirms the GitHub identity, remote head at the local commit, remote base and a nonempty GitHub comparison. The title uses a screened, convention-matching commit subject when available. The description records the verified comparison and published commit. It asserts no test results.
+
+Review the exact repository, head and base names and commits, title and description. Type the separate `CREATE PR <digest>` challenge in the terminal. The CLI rechecks local state and remote refs, checks for an existing same-repository PR, then submits once through the authenticated GitHub CLI. It returns the verified number, URL, head, base, open status and head commit. GitHub repository rules and branch protection apply. Review and merge manually through GitHub.
+
 ## Recovery and limits
 
-If push fails after commit, the workflow preserves the commit and stops. Check the recorded steps and use a new, separately approved push-only plan.
+When a commit succeeds and its push fails, preserve the commit and use the printed recovery command. Push-only screens the remaining outgoing history and requires a fresh publication approval. When GitHub already has the commit, the CLI verifies upstream and skips the push. If tracking cannot be verified, inspect and resolve it locally. To continue directly to PR planning after push recovery, add `--pr`.
 
 ```bash
-bash scripts/publish.sh "$REPOSITORY" --push-only
+bash scripts/publish.sh "$REPOSITORY" --push-only --base=main
 ```
 
-Push-only recovery screens existing outgoing history and uses neither staging, a new commit, nor Gemini. It can leave unrelated staged work in place. The workflow neither retries writes automatically nor rolls back partial work, such as a created repository or a changed index.
+Add `--bootstrap-main` to recover an approved initial main publication while the remote still advertises no refs. If the push succeeded but PR planning or creation failed, was interrupted, or was declined, use PR-only recovery. It checks the published head and returns an existing matching open PR if found. A new PR still requires approval. Neither recovery mode invokes Gemini. PR-only performs no Git writes. The workflow preserves successful operations and performs no automatic write retries.
 
-This first implementation supports standalone worktrees, attached branches and credential-free GitHub HTTPS remotes with one effective destination and standard tracking. It stops on divergent or locally unavailable remote history, a nonempty destination without the selected branch, shallow/grafted history, or unsupported configuration. Publication scans full selected files up to 1 MiB and all outgoing commit snapshots within bounded commit, object, byte and time budgets. Binary or non-UTF-8 files, raw credentials, and symlinks or submodules in outgoing history fail closed. Git attribute conversions that alter approved bytes cause staging verification to fail before commit. Heuristics can miss secrets and withhold legitimate material. Local and remote reads are snapshots, so the operator should avoid concurrent writers. The separate fingerprint scope is described in the walkthrough.
+```bash
+bash scripts/publish.sh "$REPOSITORY" --pr-only --base=main
+```
+
+Exit status `0` indicates successful execution, a verified existing PR, or a successful no-op or offline plan. Invalid CLI usage returns `2`, approval or safety failures generally return `1`, and keyboard interruptions return `130`. The wrapper preserves nonzero subprocess statuses when supplied, including the ADK review timeout status `124`. Consult the execution transcript for completed steps before recovery.
+
+Publication supports standalone worktrees, attached branches and credential-free GitHub HTTPS remotes with one effective destination and standard tracking. It rejects shallow or grafted history, unavailable or divergent remote feature tips, and unsupported configuration. Screening covers selected files up to 1 MiB and outgoing commit snapshots within bounded commit, object, byte and time budgets. Binary or non-UTF-8 files, raw credentials, and symlinks or submodules in outgoing history fail closed. Git attribute conversions that alter approved bytes fail staging verification. Secret screening is heuristic. Selected Python files and outgoing snapshots use the same syntax-aware check for credential bindings. Recognized runtime references can proceed to local review. Hardcoded values, ambiguous credential expressions, malformed Python, and credential signatures in source or test fixtures remain blocked. Local findings report a safe file label and a source line when available. Model-facing evidence retains its conservative content filter. Keep writers idle during approval and execution. Git applies an atomic old-tip condition to the pushed feature ref. Independent base refs can still move between checks and the push or PR request. GitHub PR creation uses branch names. The CLI checks the resulting head and reports verification failure if it differs.

@@ -1,6 +1,7 @@
 """Exercise publication using disposable repositories and a mocked GitHub transport."""
 
-from contextlib import redirect_stdout
+from base64 import b64encode
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -11,11 +12,18 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlunsplit
 
 from src import git_tools
-from src.publication import execute, make_plan
+from src.acceptance_session import COMPLETION_KEY, METADATA_KEY
+from src.publication import _recommend, execute, main, make_plan
+from src.publication_pr import execute_pr, make_pr_plan
 from src.publication_remote import Destination, GitHub, destination_for, github_slug
-from src.publication_repo import PublicationError, inspection_for_publication, next_number, repository_state
+from src.publication_repo import (
+    PublicationError, inspection_for_publication, next_number, publication_risk, repository_state,
+)
+from src.security import filtered_text
 
 IDENTITY = {
     "GIT_AUTHOR_NAME": "Publication Fixture", "GIT_AUTHOR_EMAIL": "author@example.invalid",
@@ -37,6 +45,12 @@ class LocalGitHub(GitHub):
         self.bare = bare
         self.created = False
         self.fail_push = False
+        self.push_calls = 0
+        self.protected_branches = {"main"}
+        self.prs = []
+        self.post_calls = 0
+        self.post_failure = None
+        self.comparison = {"status": "ahead", "ahead_by": 1, "file_count": 1}
 
     def visibility(self, slug: str) -> str | None:
         assert slug == "fixture/project"
@@ -47,18 +61,50 @@ class LocalGitHub(GitHub):
         git(self.bare, "init", "--bare", "--initial-branch=main")
         self.created = True
 
-    def tip(self, destination: Destination, branch: str) -> str | None:
-        return git(self.bare, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}") or None
+    def protected(self, destination: Destination, branch: str) -> bool:
+        return branch in self.protected_branches
 
-    def push(self, repo: Path, destination: Destination, branch: str) -> None:
+    def _env(self) -> dict[str, str]:
+        return {**git_tools._GIT_ENV, "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.{self.bare.as_uri()}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/fixture/project.git"}
+
+    def _push_location(self, repo: Path, destination: Destination) -> str:
+        super()._push_location(repo, destination)
+        return self.bare.as_uri()
+
+    def push(self, repo: Path, destination: Destination, branch: str, commit: str) -> None:
+        self.push_calls += 1
         if self.fail_push:
             raise PublicationError("Fixture push failed.", 17)
-        subprocess.run(
-            [git_tools.GIT, "-C", str(repo), "-c", f"url.{self.bare.as_uri()}.insteadOf={destination.url}",
-             "push", "--set-upstream", "--", destination.name, f"refs/heads/{branch}:refs/heads/{branch}"],
-            env={**git_tools._GIT_ENV, "GIT_ALLOW_PROTOCOL": "file"},
-            check=True, capture_output=True, timeout=10,
-        )
+        super().push(repo, destination, branch, commit)
+
+    def api(self, method: str, endpoint: str, *fields: str) -> object:
+        assert endpoint.startswith("repos/fixture/project/")
+        if "/compare/" in endpoint:
+            return self.comparison
+        assert endpoint == "repos/fixture/project/pulls"
+        if method == "GET":
+            assert "state=open" in fields
+            return list(self.prs)
+        assert method == "POST"
+        self.post_calls += 1
+        if self.post_failure == "before":
+            raise PublicationError("Fixture PR failure.", 19)
+        payload = dict(field.split("=", 1) for field in fields if "=" in field)
+        assert payload["title"] and payload["body"]
+        head, base = payload["head"], payload["base"]
+        destination = Destination("origin", "fixture/project", "private", False, False, None)
+        result = {
+            "number": 1, "html_url": "https://github.com/fixture/project/pull/1", "state": "open",
+            "head": {"repo": {"full_name": "fixture/project"}, "ref": head,
+                     "sha": self.tip(destination, head)},
+            "base": {"repo": {"full_name": "fixture/project"}, "ref": base},
+        }
+        self.prs.append(result)
+        if self.post_failure == "after":
+            raise KeyboardInterrupt
+        return result
 
 
 class PublicationTests(unittest.TestCase):
@@ -91,7 +137,8 @@ class PublicationTests(unittest.TestCase):
                                "origin", slug, visibility)
 
     def publish(self, files=("readme.txt",), description="Explain the fixture"):
-        plan = make_plan(self.state(), self.destination(), files, description)
+        state = self.state()
+        plan = make_plan(state, self.destination(), files, description, bootstrap=state.branch == "main")
         with redirect_stdout(StringIO()) as output:
             execute(self.client, plan, plan.challenge, interactive=True)
         return plan, output.getvalue()
@@ -111,17 +158,24 @@ class PublicationTests(unittest.TestCase):
         self.assertIn("Verified:", output)
         self.assertEqual(git(self.repo, "ls-tree", "--name-only", "HEAD"), "readme.txt")
         self.assertEqual(self.client.tip(plan.destination, "main"), self.state().head)
+        git(self.repo, "switch", "-c", "ai-proj/fixture")
+        self.assertEqual(self.state().upstream, ())
         (self.repo / "readme.txt").write_text("Updated content\n")
         second, _ = self.publish(description="Update the fixture")
         self.assertEqual(second.message, "ai-proj:2-Update the fixture")
-        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/main")
+        self.assertIsNone(second.destination.tip)
+        self.assertEqual(git(self.repo, "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/ai-proj/fixture")
+        (self.repo / "readme.txt").write_text("Tracking branch update\n")
+        third, _ = self.publish(description="Update the tracking branch")
+        self.assertEqual(third.message, "ai-proj:3-Update the tracking branch")
+        self.assertIsNotNone(third.destination.tip)
         self.assertEqual(set(self.state().changes), {".gitignore", "leave.txt"})
 
     def test_approval_and_drift_prevent_all_writes(self) -> None:
         content = self.repo / "readme.txt"
         content.write_text("Before approval")
         state = self.state()
-        plan = make_plan(state, self.destination(state), ("readme.txt",), "Initial plan")
+        plan = make_plan(state, self.destination(state), ("readme.txt",), "Initial plan", bootstrap=True)
         for approval, interactive in (("no", True), (plan.challenge, False)):
             with self.assertRaisesRegex(PublicationError, "approval"):
                 execute(self.client, plan, approval, interactive=interactive)
@@ -139,8 +193,8 @@ class PublicationTests(unittest.TestCase):
         git(self.repo, "add", "elsewhere")
         state = self.state()
         with self.assertRaisesRegex(PublicationError, "unrelated"):
-            make_plan(state, self.destination(state), ("readme.txt",), "Stage")
-        plan = make_plan(state, self.destination(state), ("readme.txt", "elsewhere"), "Stage")
+            make_plan(state, self.destination(state), ("readme.txt",), "Stage", bootstrap=True)
+        plan = make_plan(state, self.destination(state), ("readme.txt", "elsewhere"), "Stage", bootstrap=True)
         with redirect_stdout(StringIO()), self.assertRaisesRegex(PublicationError, "Staged content"):
             execute(self.client, plan, plan.challenge, interactive=True)
         self.assertIsNone(self.state().head)
@@ -159,8 +213,8 @@ class PublicationTests(unittest.TestCase):
         self.assertGreater(len(state.changes), len(inspection_for_publication(str(self.repo))["changes"]))
         for path in (".env", "report.txt"):
             with self.assertRaisesRegex(PublicationError, "blocked"):
-                make_plan(state, destination, (path,), "Inspect")
-        plan = make_plan(state, destination, (".env.example", "evidence/fixture.txt", "a25.txt"), "Inspect")
+                make_plan(state, destination, (path,), "Inspect", bootstrap=True)
+        plan = make_plan(state, destination, (".env.example", "evidence/fixture.txt", "a25.txt"), "Inspect", bootstrap=True)
         self.assertEqual(plan.reviews, ("evidence/fixture.txt",))
 
     def test_history_numbering_and_blocked_outgoing_history(self) -> None:
@@ -177,12 +231,99 @@ class PublicationTests(unittest.TestCase):
         state = self.state()
         self.assertEqual(next_number(state), 9)
         with self.assertRaisesRegex(PublicationError, "history contains blocked"):
+            make_plan(state, self.destination(state), (), None, push_only=True, bootstrap=True)
+
+    def test_python_runtime_credential_handling_still_withholds_model_evidence(self) -> None:
+        field = "token"
+        expressions = (
+            'subprocess.check_output(\n'
+            '    [*admin, "create", "token", ACCOUNT, "--duration=15m"],\n'
+            '    text=True, timeout=8, stderr=subprocess.DEVNULL).strip()',
+            'investigation_run.set(run)',
+            'config["users"][0]["user"]["token"]',
+            'os.getenv("SERVICE_TOKEN")',
+            'os.environ.get("SERVICE_TOKEN")',
+            'settings.get("api_token", None)',
+            'fetch_token()',
+        )
+        sources = [f"{field} = {expression}\n" for expression in expressions]
+        sources.extend((
+            f'def kubeconfig(endpoint: str, ca: str, {field}: str) -> dict:\n'
+            f'    return {{"users": [{{"user": {{{field!r}: {field}}}}}]}}\n',
+            f'{field} == ""\n',
+            f'{field}: str = "YOUR_TOKEN"\n',
+        ))
+        for source in sources:
+            with self.subTest(source=source):
+                raw = source.encode()
+                risk = publication_risk("runtime.py", raw)
+                self.assertTrue(risk is None or risk[0] == "review", risk)
+                self.assertIsNone(filtered_text(raw)[0])
+        self.assertEqual(publication_risk("runtime.txt", b'token = os.getenv("SERVICE_TOKEN")')[0],
+                         "blocked")
+
+    def test_python_literals_ambiguous_values_and_signatures_stay_blocked(self) -> None:
+        provider_signature = "ghp_" + "a" * 32
+        # Exercise signature detection with invalid key material and a reserved domain.
+        pem_label = "PRIVATE KEY"
+        fake_pem = f"-----BEGIN {pem_label}-----\nnot-base64!\n-----END {pem_label}-----"
+        fake_url = urlunsplit(("https", "user:pass@example.invalid", "/", "", ""))
+        cases = (
+            ('token = "hardcoded-value"\n', "Non-placeholder", 1),
+            ('token = load(wrap("hardcoded-value"))\n', "Non-placeholder", 1),
+            ('token = os.getenv("SERVICE_TOKEN", "embedded-default")\n', "Non-placeholder", 1),
+            ('token = arbitrary.get("embedded-default")\n', "Non-placeholder", 1),
+            ('publish(token=obtain("literal-value"))\n', "Non-placeholder", 1),
+            ('def load(token: str = "literal-value"): pass\n', "Non-placeholder", 1),
+            ('token == "literal-value"\n', "Non-placeholder", 1),
+            ('token = make(\n', "Malformed Python", 1),
+            ('token = "literal-a" if flag else get_token()\n', "ambiguous", 1),
+            (f'configure(fetch({provider_signature!r}))\n', "Credential signature", 1),
+            ('configure("' + r'\x67hp_' + 'a' * 32 + '")\n', "Credential signature", 1),
+            (f'# synthetic fixture\nfixture = {fake_pem!r}\n', "Credential signature", 2),
+            (f'# synthetic fixture\nfixture = {fake_url!r}\n', "Credential signature", 2),
+        )
+        for path in ("source.py", "tests/test_source.py"):
+            for source, reason, line in cases:
+                with self.subTest(path=path, reason=reason):
+                    risk = publication_risk(path, source.encode())
+                    self.assertEqual(risk[0], "blocked")
+                    self.assertIn(reason, risk[1])
+                    self.assertIn(f"line {line}", risk[1])
+                    self.assertNotIn(provider_signature, risk[1])
+        risk = publication_risk("manifest.yaml", b"kind: Secret\nstringData:\n  item: literal\n")
+        self.assertEqual(risk, ("blocked", "Kubernetes Secret data manifest at line 1"))
+
+    def test_python_screening_agrees_for_selection_and_outgoing_history(self) -> None:
+        git(self.repo, "init", "--initial-branch=ai-proj/screening")
+        path = self.repo / "runtime.py"
+        path.write_text('token = os.getenv("SERVICE_TOKEN")\n')
+        state = self.state()
+        destination = self.destination(state)
+        plan = make_plan(state, destination, ("runtime.py",), "Review runtime lookup")
+        self.assertIn("runtime.py", plan.reviews)
+        git(self.repo, "add", "runtime.py")
+        git(self.repo, "commit", "-m", "Add runtime lookup")
+        state = self.state()
+        history = make_plan(state, self.destination(state), (), None, push_only=True)
+        self.assertEqual(history.reviews, (f"{state.head[:12]}:runtime.py",))
+
+        path.write_text('token = load("literal-value")\n')
+        state = self.state()
+        with self.assertRaisesRegex(PublicationError, r"runtime\.py.*blocked.*line 1") as selected:
+            make_plan(state, self.destination(state), ("runtime.py",), "Review literal")
+        self.assertNotIn("literal-value", str(selected.exception))
+        git(self.repo, "add", "runtime.py")
+        git(self.repo, "commit", "-m", "Add fixture literal")
+        state = self.state()
+        with self.assertRaisesRegex(PublicationError, r"history.*blocked.*runtime\.py.*line 1") as outgoing:
             make_plan(state, self.destination(state), (), None, push_only=True)
+        self.assertNotIn("literal-value", str(outgoing.exception))
 
     def test_failed_push_recovery_keeps_commit_and_no_change_is_a_noop(self) -> None:
         (self.repo / "readme.txt").write_text("New content")
         state = self.state()
-        plan = make_plan(state, self.destination(state), ("readme.txt",), "Review content")
+        plan = make_plan(state, self.destination(state), ("readme.txt",), "Review content", bootstrap=True)
         self.client.fail_push = True
         with redirect_stdout(StringIO()) as output, self.assertRaises(PublicationError) as failed:
             execute(self.client, plan, plan.challenge, interactive=True)
@@ -192,7 +333,7 @@ class PublicationTests(unittest.TestCase):
         self.assertIsNotNone(head)
         self.client.fail_push = False
         state = self.state()
-        recovery = make_plan(state, self.destination(state), (), None, push_only=True)
+        recovery = make_plan(state, self.destination(state), (), None, push_only=True, bootstrap=True)
         self.assertEqual(recovery.outgoing, (head,))
         self.assertIsNone(recovery.message)
         with redirect_stdout(StringIO()):
@@ -200,6 +341,11 @@ class PublicationTests(unittest.TestCase):
         state = self.state()
         self.assertEqual(state.head, head)
         self.assertEqual(next_number(state), 2)
+        git(self.repo, "switch", "-c", "ai-proj/recovery")
+        outgoing = make_plan(self.state(), self.destination(), (), None, push_only=True)
+        with redirect_stdout(StringIO()):
+            execute(self.client, outgoing, outgoing.challenge, interactive=True)
+        state = self.state()
         no_op = make_plan(state, self.destination(state), (), None, push_only=True)
         with redirect_stdout(StringIO()) as output:
             execute(self.client, no_op, no_op.challenge, interactive=True)
@@ -218,6 +364,62 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse(inspection_for_publication(str(self.repo))["success"])
         self.assertFalse(self.client.created)
 
+    def test_github_https_environment_validates_token_before_encoding(self) -> None:
+        client = GitHub()
+        sample = b"a" * 16
+        with patch.object(client, "_gh", return_value=sample + b"\n") as cli:
+            env = client._env()
+            cli.assert_called_once_with("auth", "token", "--hostname", "github.com")
+        encoded = b64encode(b"x-access-token:" + sample).decode("ascii")
+        self.assertEqual(env["GIT_CONFIG_VALUE_4"], "Authorization: Basic " + encoded)
+        self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "https")
+        with patch.object(client, "_gh", return_value=b"invalid value"):
+            with self.assertRaisesRegex(PublicationError, "usable authentication token"):
+                client._env()
+
+    def test_tracked_runtime_deletion_keeps_binary_blocked_in_outgoing_history(self) -> None:
+        branch = "ai-proj/runtime-cleanup"
+        git(self.repo, "init", "--initial-branch", branch)
+        path = "git_agent/.adk/session.db"
+        artifact = self.repo / path
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"SQLite format 3\0\xff")
+        git(self.repo, "add", path)
+        git(self.repo, "commit", "-m", "Fixture baseline with runtime database")
+        inherited = self.state().head
+        destination = Destination("origin", "fixture/project", "private", False, False, None)
+        self.client.create(destination)
+        git(self.repo, "remote", "add", "origin", destination.url)
+        # A tracked path still requires screening even when the ignore rule matches.
+        (self.repo / ".gitignore").write_text("/git_agent/.adk/\n")
+        artifact.write_bytes(artifact.read_bytes() + b"changed")
+        with self.assertRaisesRegex(PublicationError, "Selected path .*blocked"):
+            make_plan(self.state(), self.destination(), (path,), "Remove runtime database")
+        artifact.unlink()
+        with self.assertRaisesRegex(PublicationError, "Outgoing history contains blocked content"):
+            make_plan(self.state(), self.destination(), (path, ".gitignore"), "Remove runtime database")
+        self.assertEqual(self.client.push_calls, 0)
+
+        # Simulate a destination that already has this baseline as its branch tip.
+        subprocess.run([git_tools.GIT, "-C", str(self.repo), "push", "--", self.client.bare.as_uri(),
+                        f"refs/heads/{branch}:refs/heads/{branch}"],
+                       env={**git_tools._GIT_ENV, "GIT_ALLOW_PROTOCOL": "file"},
+                       check=True, capture_output=True, timeout=10)
+        state = self.state()
+        destination = self.destination(state)
+        self.assertEqual(destination.tip, inherited)
+        plan = make_plan(state, destination, (path, ".gitignore"), "Remove runtime database")
+        self.assertIsNone(dict(plan.files)[path])
+        with self.assertRaisesRegex(PublicationError, "approval"):
+            execute(self.client, plan, "no", interactive=True)
+        self.assertEqual(self.state(), state)
+        with redirect_stdout(StringIO()):
+            execute(self.client, plan, plan.challenge, interactive=True)
+        self.assertNotIn(path, git(self.client.bare, "ls-tree", "-r", "--name-only", f"refs/heads/{branch}"))
+        self.assertEqual(git(self.client.bare, "ls-tree", "-r", "--name-only", inherited), path)
+        artifact.write_bytes(b"SQLite format 3\0\xff")
+        self.assertNotIn(path, self.state().changes)
+
     def test_github_metadata_and_creation_commands(self) -> None:
         client = GitHub()
         with patch.object(client, "_gh") as cli:
@@ -230,6 +432,486 @@ class PublicationTests(unittest.TestCase):
             self.assertTrue(plan.create)
             client.create(plan)
             cli.assert_called_with("repo", "create", "fixture/project", "--private")
+
+    def published_feature(self, *, publish: bool = True) -> Destination:
+        """Set up an approved bootstrap and a feature branch in disposable repos."""
+        (self.repo / "readme.txt").write_text("Base content\n")
+        self.publish()
+        git(self.repo, "switch", "-c", "ai-proj/fixture")
+        (self.repo / "readme.txt").write_text("Feature content\n")
+        if publish:
+            self.publish(description="Explain feature changes")
+        return self.destination()
+
+    def test_protected_branch_and_detached_head(self) -> None:
+        self.published_feature()
+        for base in ("ai-proj/fixture", "main"):
+            if base == "main":
+                git(self.repo, "switch", "main")
+            for bootstrap in (False, True):
+                with self.assertRaisesRegex(PublicationError, "protected"):
+                    make_plan(self.state(), self.destination(), (), None, push_only=True,
+                              bootstrap=bootstrap, base=base)
+        git(self.repo, "switch", "--detach")
+        with self.assertRaisesRegex(PublicationError, "attached"):
+            self.state()
+
+    def test_remote_divergence_and_push_advertisement_drift(self) -> None:
+        destination = self.published_feature(publish=False)
+        state = self.state()
+        plan = make_plan(state, destination, ("readme.txt",), "Feature changes")
+        real_push = self.client.push
+
+        def raced_push(repo, remote, branch, commit):
+            git(self.client.bare, "update-ref", f"refs/heads/{branch}", state.head)
+            real_push(repo, remote, branch, commit)
+
+        with patch.object(self.client, "push", side_effect=raced_push), redirect_stdout(StringIO()) as out:
+            with self.assertRaisesRegex(PublicationError, "push failed"):
+                execute(self.client, plan, plan.challenge, interactive=True)
+        self.assertIn("--push-only", out.getvalue())
+        self.assertEqual(self.client.tip(destination, state.branch), state.head)
+        git(self.repo, "switch", "main")
+        git(self.repo, "commit", "--allow-empty", "-m", "Divergent commit")
+        divergent = git(self.repo, "rev-parse", "HEAD")
+        subprocess.run([git_tools.GIT, "-C", str(self.repo), "push", self.client.bare.as_uri(),
+                        f"main:refs/heads/{state.branch}"],
+                       env={**git_tools._GIT_ENV, "GIT_ALLOW_PROTOCOL": "file"},
+                       check=True, capture_output=True, timeout=10)
+        git(self.repo, "switch", state.branch)
+        self.assertEqual(self.destination().tip, divergent)
+        with self.assertRaisesRegex(PublicationError, "divergent"):
+            make_plan(self.state(), self.destination(), (), None, push_only=True)
+
+    def test_remote_protection_change_invalidates_approved_plan(self) -> None:
+        self.published_feature()
+        state = self.state()
+        destination = self.destination(state)
+        (self.repo / "readme.txt").write_text("Approved follow-up")
+        state = self.state()
+        plan = make_plan(state, destination, ("readme.txt",), "Follow up")
+        self.client.protected_branches.add(state.branch)
+        pushes = self.client.push_calls
+        with self.assertRaisesRegex(PublicationError, "protected"):
+            execute(self.client, plan, plan.challenge, interactive=True)
+        self.assertEqual(self.client.push_calls, pushes)
+        self.assertEqual(self.state(), state)
+
+    def test_cli_rejected_publication_performs_no_writes(self) -> None:
+        self.published_feature(publish=False)
+        state = self.state()
+        args = ["publication", str(self.repo), "--report-dir", str(self.base), "--pr"]
+        with (patch("sys.argv", args), patch("sys.stdin.isatty", return_value=True),
+              patch("builtins.input", side_effect=["origin", "", "1", "Reviewed changes", "REVIEWED", "no"]),
+              patch("src.publication.GitHub", return_value=self.client), patch("src.publication._recommend"),
+              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+            self.assertEqual(main(), 1)
+        self.assertIn("Explicit interactive approval", errors.getvalue())
+        self.assertEqual(self.state(), state)
+        self.assertEqual(self.client.push_calls, 1)
+        self.assertEqual(self.client.post_calls, 0)
+
+    def test_pr_verification_approval_and_duplicate_prevention(self) -> None:
+        destination = self.published_feature()
+        plan = make_pr_plan(self.client, self.state(), destination, "main")
+        self.assertEqual(plan.title, "Explain feature changes")
+        self.assertIn(self.state().head, plan.body)
+        self.assertNotIn("passed", plan.body)
+        for approval, interactive in (("no", True), (plan.challenge, False)):
+            with self.assertRaisesRegex(PublicationError, "PR approval"):
+                execute_pr(self.client, plan, approval, interactive=interactive)
+        self.assertEqual(self.client.post_calls, 0)
+        result = execute_pr(self.client, plan, plan.challenge, interactive=True)
+        self.assertEqual((result.number, result.url, result.head, result.base, result.status),
+                         (1, "https://github.com/fixture/project/pull/1", self.state().branch, "main", "open"))
+        self.assertEqual(make_pr_plan(self.client, self.state(), destination, "main"), result)
+        self.assertEqual(execute_pr(self.client, plan, plan.challenge, interactive=True), result)
+        self.assertEqual(self.client.post_calls, 1)
+        self.client.prs[0]["head"]["repo"]["full_name"] = "other/project"
+        with self.assertRaisesRegex(PublicationError, "repository"):
+            make_pr_plan(self.client, self.state(), destination, "main")
+
+    def test_pr_checks_comparison_and_revalidates_remote_and_local_state(self) -> None:
+        destination = self.published_feature()
+        state = self.state()
+        with self.assertRaisesRegex(PublicationError, "base is missing"):
+            make_pr_plan(self.client, state, destination, "missing")
+        with patch.object(self.client, "tips", return_value=(None, state.head)):
+            with self.assertRaisesRegex(PublicationError, "head differs"):
+                make_pr_plan(self.client, state, destination, "main")
+        with patch.object(self.client, "comparison", {"status": "ahead", "ahead_by": 1, "file_count": 0}):
+            with self.assertRaisesRegex(PublicationError, "relative"):
+                make_pr_plan(self.client, state, destination, "main")
+        plan = make_pr_plan(self.client, state, destination, "main")
+        git(self.client.bare, "update-ref", "refs/heads/main", state.head)
+        with self.assertRaisesRegex(PublicationError, "base changed"):
+            execute_pr(self.client, plan, plan.challenge, interactive=True)
+        (self.repo / "local.txt").write_text("Worktree drift")
+        with self.assertRaisesRegex(PublicationError, "Local repository changed"):
+            execute_pr(self.client, plan, plan.challenge, interactive=True)
+        self.assertEqual(self.client.post_calls, 0)
+
+    def test_cli_partial_success_pr_only_recovery_and_uncertain_post(self) -> None:
+        self.published_feature(publish=False)
+        self.client.post_failure = "before"
+
+        def approve(prompt: str) -> str:
+            answers = {
+                "Enter the configured remote to publish to: ": "origin",
+                "Visibility [private/public, default private]: ": "",
+                "Enter the numbers of the reviewed files to stage (comma separated): ": "1",
+                "Enter the reviewed commit description without numbering: ": "Reviewed changes",
+                "Type REVIEWED after checking all selected and restricted items locally: ": "REVIEWED",
+            }
+            if prompt in {"Approval: ", "PR approval: "}:
+                return out.getvalue().split("Type exactly: ")[-1].splitlines()[0]
+            return answers[prompt]
+
+        def run(*options: str) -> tuple[int, str]:
+            nonlocal out
+            out = StringIO()
+            args = ["publication", str(self.repo), "--report-dir", str(self.base), *options]
+            with (patch("sys.argv", args), patch("sys.stdin.isatty", return_value=True),
+                  patch("builtins.input", side_effect=approve), patch("src.publication.GitHub", return_value=self.client),
+                  patch("src.publication._recommend") as review, redirect_stdout(out), redirect_stderr(out)):
+                status = main()
+                self.assertEqual(review.call_count, int("--pr" in options))
+            return status, out.getvalue()
+
+        out = StringIO()
+        status, output = run("--pr")
+        self.assertEqual(status, 19)
+        self.assertIn("Branch publication verified", output)
+        self.assertIn("--pr-only", output)
+        commit = self.state().head
+        pushes = self.client.push_calls
+        self.client.post_failure = "after"
+        status, output = run("--pr-only")
+        self.assertEqual(status, 0, output)
+        self.assertIn("Verified PR #1", output)
+        self.assertEqual(run("--pr-only")[0], 0)
+        self.assertEqual(self.client.post_calls, 2)
+        self.assertEqual(self.client.push_calls, pushes)
+        self.assertEqual(self.state().head, commit)
+
+    def test_offline_cli_avoids_model_and_github(self) -> None:
+        self.published_feature()
+        for branch in ("ai-proj/fixture", "ai-proj/live-kubernetes-integration", "ai-proj/branch-pr-management"):
+            git(self.repo, "config", f"branch.{branch}.vscode-merge-base", "origin/main")
+        before = self.state()
+        argv = ["publication", str(self.repo), "--offline"]
+        with (patch("sys.argv", argv), patch("src.publication.GitHub") as client,
+              patch("src.publication._recommend") as review, redirect_stdout(StringIO()) as output):
+            self.assertEqual(main(), 0)
+        client.assert_not_called()
+        review.assert_not_called()
+        self.assertIn("Configured upstream: origin/ai-proj/fixture", output.getvalue())
+        self.assertIn("Next commit number: 3", output.getvalue())
+        self.assertEqual(self.state(), before)
+
+    def test_offline_cli_reports_only_safe_rejected_config_key(self) -> None:
+        self.published_feature()
+        argv = ["publication", str(self.repo), "--offline"]
+        token = "YOUR_TOKEN"
+        git(self.repo, "config", "credential.helper", f"!echo {token}")
+        with (patch("sys.argv", argv), patch("src.publication.GitHub") as client,
+              patch("src.publication._recommend") as review, redirect_stderr(StringIO()) as errors):
+            self.assertEqual(main(), 1)
+        self.assertIn("credential.helper", errors.getvalue())
+        self.assertNotIn(token, errors.getvalue())
+        client.assert_not_called()
+        review.assert_not_called()
+
+    @staticmethod
+    def fresh_session() -> dict:
+        """Match the local ADK response for the installed CLI application and user."""
+        return {"id": "fixture-session", "appName": "git_agent", "userId": "cli-user", "events": []}
+
+    def test_unready_local_adk_session_never_invokes_cli(self) -> None:
+        fresh = self.fresh_session()
+        cases = (
+            ([URLError("offline")], "server is unavailable"),
+            ([HTTPError("fixture", 403, "", {}, None)], "creation was rejected"),
+            ([fresh, HTTPError("fixture", 404, "", {}, None)], "lost before invocation"),
+            ([fresh, {**fresh, "userId": "other"}], "application or user differs"),
+            ([fresh, {**fresh, "appName": "other"}], "application or user differs"),
+            ([fresh, {**fresh, "id": "other"}], "session ID"),
+            ([fresh, {**fresh, "events": [{}]}], "verified as fresh"),
+        )
+        for responses, message in cases:
+            with (self.subTest(message=message),
+                  patch("src.publication.shutil.which", return_value="/fixture/agents-cli"),
+                  patch("src.publication._request", side_effect=responses),
+                  patch("src.publication.subprocess.run") as run):
+                with self.assertRaisesRegex(PublicationError, message):
+                    _recommend(self.repo, self.base)
+                run.assert_not_called()
+
+    def seed_ref(self, source: str, target: str) -> None:
+        """Transfer fixture objects to the local bare destination."""
+        subprocess.run([git_tools.GIT, "-C", str(self.repo), "push", "--", self.client.bare.as_uri(),
+                        f"{source}:{target}"], env={**git_tools._GIT_ENV, "GIT_ALLOW_PROTOCOL": "file"},
+                       check=True, capture_output=True, timeout=10)
+
+    def test_cli_new_feature_uses_verified_main_and_completes_pr(self) -> None:
+        git(self.repo, "init", "--initial-branch=main")
+        source = self.repo / "remote.py"
+        field = "token"
+        legacy = f'def runtime_value():\n    {field} = run_cli("auth", "{field}").strip()\n'
+        source.write_text(legacy)
+        self.assertEqual(publication_risk("remote.py", legacy.encode())[0], "blocked")
+        (self.repo / ".gitignore").write_text("/git_agent/.adk/\n")
+        git(self.repo, "add", "--", "remote.py", ".gitignore")
+        git(self.repo, "commit", "-m", "ai-proj:2-Existing runtime lookup")
+        baseline = git(self.repo, "rev-parse", "HEAD")
+        self.client.create(Destination("origin", "fixture/project", "private", False, True, None))
+        self.seed_ref("refs/heads/main", "refs/heads/main")
+        git(self.repo, "remote", "add", "origin", "https://github.com/fixture/project.git")
+        branch = "ai-proj/lifecycle"
+        git(self.repo, "switch", "-c", branch)
+        self.assertEqual(self.state().upstream, ())
+        source.write_text(f"def runtime_value():\n    {field} = retrieve_runtime_value()\n")
+        (self.repo / "leave.txt").write_text("Excluded local file\n")
+        runtime = self.repo / "git_agent" / ".adk"
+        runtime.mkdir(parents=True)
+        (runtime / "session.db").write_bytes(b"SQLite fixture\0\xff")
+        out = StringIO()
+        fresh = self.fresh_session()
+        final = {**fresh, "events": [
+            {"author": "git_agent", "invocationId": "turn", "content": {"parts": [
+                {"functionResponse": {"name": "inspect_repository", "response": {"success": True}}}
+            ]}},
+            {"author": "git_agent", "invocationId": "turn", "finishReason": "STOP",
+             "content": {"role": "model", "parts": [{"text": "Review the runtime lookup."}]},
+             "actions": {"stateDelta": {COMPLETION_KEY: True}}},
+        ]}
+        real_run = subprocess.run
+        cli_calls = []
+
+        def mock_process(argv, **kwargs):
+            if argv[0] != "/fixture/agents-cli":
+                return real_run(argv, **kwargs)
+            cli_calls.append(argv)
+            self.assertEqual(request.call_count, 2)
+            self.assertIn("screened 0 outgoing commits", out.getvalue())
+            kwargs["stdout"].write(b"Review the runtime lookup.\n")
+            return subprocess.CompletedProcess(argv, 0)
+
+        def approve(prompt: str) -> str:
+            if prompt in {"Approval: ", "PR approval: "}:
+                if prompt == "Approval: ":
+                    self.assertEqual(self.state().head, baseline)
+                    self.assertEqual(self.client.push_calls, 0)
+                else:
+                    self.assertEqual(self.client.push_calls, 1)
+                    self.assertEqual(self.client.post_calls, 0)
+                return out.getvalue().split("Type exactly: ")[-1].splitlines()[0]
+            return {
+                "Enter the configured remote to publish to: ": "origin",
+                "Visibility [private/public, default private]: ": "",
+                "Enter the numbers of the reviewed files to stage (comma separated): ": "2",
+                "Enter the reviewed commit description without numbering: ": "Clarify runtime lookup",
+                "Type REVIEWED after checking all selected and restricted items locally: ": "REVIEWED",
+            }[prompt]
+
+        class Transcript(StringIO):
+            """Expose a binary facade for the captured CLI transcript."""
+            @property
+            def buffer(self):
+                return self
+            def write(self, value):
+                return super().write(value.decode() if isinstance(value, bytes) else value)
+
+        out = Transcript()
+        argv = ["publication", str(self.repo), "--report-dir", str(self.base), "--pr"]
+        with (patch("sys.argv", argv), patch("sys.stdin.isatty", return_value=True),
+              patch("builtins.input", side_effect=approve), patch("src.publication.GitHub", return_value=self.client),
+              patch("src.publication.shutil.which", return_value="/fixture/agents-cli"),
+              patch("src.publication._request", side_effect=[fresh, fresh, final]) as request,
+              patch("src.publication.subprocess.run", side_effect=mock_process),
+              redirect_stdout(out), redirect_stderr(out)):
+            self.assertEqual(main(), 0, out.getvalue())
+        self.assertEqual(len(cli_calls), 1)
+        self.assertEqual(request.call_count, 3)
+        self.assertIn("Verified PR #1", out.getvalue())
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), "ai-proj:3-Clarify runtime lookup")
+        self.assertEqual(git(self.repo, "rev-parse", "@{upstream}"), self.state().head)
+        self.assertEqual(git(self.client.bare, "rev-parse", "refs/heads/main"), baseline)
+        self.assertEqual(git(self.repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines(),
+                         [".gitignore", "remote.py"])
+        self.assertEqual(set(self.state().changes), {"leave.txt"})
+
+    def test_verified_base_missing_unrelated_or_moved_fails_closed(self) -> None:
+        self.published_feature(publish=False)
+        state = self.state()
+        destination = self.destination()
+        self.assertEqual(destination.base_tip, state.head)
+        self.assertFalse(destination.empty)
+        plan = make_plan(state, destination, ("readme.txt",), "Review changes")
+        bare = self.client.bare
+        tree = git(bare, "rev-parse", "refs/heads/main^{tree}")
+        remote_only = git(bare, "commit-tree", tree, "-p", state.head, "-m", "Remote-only change")
+        git(bare, "update-ref", "refs/heads/main", remote_only)
+        with self.assertRaisesRegex(PublicationError, "base.*changed"):
+            execute(self.client, plan, plan.challenge, interactive=True)
+        self.assertEqual(self.state(), state)
+        with self.assertRaisesRegex(PublicationError, "unavailable locally"):
+            make_plan(state, self.destination(), ("readme.txt",), "Review changes")
+
+        unrelated = git(self.repo, "commit-tree", tree, "-m", "Unrelated fixture root")
+        self.seed_ref(unrelated, "refs/heads/other")
+        git(bare, "update-ref", "refs/heads/main", unrelated)
+        with self.assertRaisesRegex(PublicationError, "unrelated"):
+            make_plan(state, self.destination(), ("readme.txt",), "Review changes")
+        git(bare, "update-ref", "-d", "refs/heads/main")
+        with self.assertRaisesRegex(PublicationError, "base is missing"):
+            make_plan(state, self.destination(), ("readme.txt",), "Review changes")
+
+    def test_outgoing_intermediate_credential_blocks_cli_before_inference(self) -> None:
+        self.published_feature(publish=False)
+        field = "token"
+        path = self.repo / "intermediate.py"
+        path.write_text(f'{field} = "hardcoded-value"\n')
+        git(self.repo, "add", "intermediate.py")
+        git(self.repo, "commit", "-m", "Temporary fixture")
+        git(self.repo, "rm", "intermediate.py")
+        git(self.repo, "commit", "-m", "Remove temporary fixture")
+        state = self.state()
+        argv = ["publication", str(self.repo), "--report-dir", str(self.base), "--pr"]
+        with (patch("sys.argv", argv), patch("sys.stdin.isatty", return_value=True),
+              patch("builtins.input", side_effect=["origin", ""]),
+              patch("src.publication.GitHub", return_value=self.client),
+              patch("src.publication._recommend") as review, redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err):
+            self.assertEqual(main(), 1)
+        review.assert_not_called()
+        self.assertIn("Outgoing history contains blocked content", err.getvalue())
+        self.assertIn("Inference: not attempted", err.getvalue())
+        self.assertEqual(self.state(), state)
+
+    def test_uncertain_successful_push_is_verified_without_repeat(self) -> None:
+        destination = self.published_feature(publish=False)
+        state = self.state()
+        plan = make_plan(state, destination, ("readme.txt",), "Review feature changes")
+        real_push = self.client.push
+
+        def uncertain(*args):
+            real_push(*args)
+            raise PublicationError("Fixture connection closed after upload.")
+
+        with (patch.object(self.client, "push", side_effect=uncertain),
+              redirect_stdout(StringIO()) as output, self.assertRaisesRegex(PublicationError, "closed")):
+            execute(self.client, plan, plan.challenge, interactive=True)
+        self.assertIn("--push-only", output.getvalue())
+        committed = self.state()
+        self.assertEqual(self.destination().tip, committed.head)
+        recovery = make_plan(committed, self.destination(), (), None, push_only=True)
+        with (patch.object(self.client, "push") as repeat, redirect_stdout(StringIO())):
+            self.assertEqual(execute(self.client, recovery, recovery.challenge, interactive=True), committed.head)
+        repeat.assert_not_called()
+        self.assertEqual(committed, self.state())
+
+    def test_staging_conversion_and_post_recommendation_drift_stop_cli(self) -> None:
+        self.published_feature(publish=False)
+        path = self.repo / "readme.txt"
+        (self.repo / ".gitattributes").write_text("*.txt text eol=lf\n")
+        path.write_bytes(b"Line ending\r\n")
+        git(self.repo, "add", "readme.txt")
+        argv = ["publication", str(self.repo), "--report-dir", str(self.base)]
+        with (patch("sys.argv", argv), patch("sys.stdin.isatty", return_value=True),
+              patch("builtins.input", side_effect=["origin", ""]),
+              patch("src.publication.GitHub", return_value=self.client),
+              patch("src.publication._recommend") as review, redirect_stdout(StringIO()) as out,
+              redirect_stderr(StringIO()) as err):
+            self.assertEqual(main(), 1)
+        review.assert_not_called()
+        self.assertIn("Git converts the approved bytes", out.getvalue())
+        self.assertIn("index contains blocked content", err.getvalue())
+
+        path.write_text("Normalized follow-up\n")
+        def drift(*args):
+            path.write_text("Changed during recommendation\n")
+        with (patch("sys.argv", argv), patch("sys.stdin.isatty", return_value=True),
+              patch("builtins.input", side_effect=["origin", ""]) as prompt,
+              patch("src.publication.GitHub", return_value=self.client),
+              patch("src.publication._recommend", side_effect=drift) as review,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err):
+            self.assertEqual(main(), 1)
+        review.assert_called_once()
+        self.assertEqual(prompt.call_count, 2)
+        self.assertIn("Local repository changed after preflight", err.getvalue())
+
+    def test_recommendation_metadata_uses_existing_verification_request(self) -> None:
+        for status, finish_reason in ((0, "STOP"), (0, "MAX_TOKENS"), (17, "MAX_TOKENS"), (124, None)):
+            with self.subTest(status=status, finish_reason=finish_reason), TemporaryDirectory() as temporary:
+                valid = finish_reason == "STOP"
+                fresh = self.fresh_session()
+                session = {
+                    **fresh,
+                    "events": [
+                        {"author": "git_agent", "invocationId": "fixture-turn", "content": {"parts": [
+                            {"functionResponse": {"name": "inspect_repository", "response": {"success": True}}},
+                        ]}},
+                        {"author": "git_agent", "invocationId": "fixture-turn", "finishReason": finish_reason,
+                         "content": {"role": "model", "parts": [{"text": "Fixture report"}]},
+                         "actions": {"stateDelta": {COMPLETION_KEY: valid, METADATA_KEY: {
+                             "calls": [
+                                 {"finish_reason": "STOP", "token_counts": {"total": 315}, "usage_complete": True},
+                                 {"finish_reason": finish_reason, "token_counts": {"total": 8462},
+                                  "usage_complete": finish_reason is not None},
+                             ],
+                             "inspection": "succeeded", "tools": ["inspect_repository"],
+                             "failure": "output_limit" if finish_reason == "MAX_TOKENS" else None,
+                         }}}},
+                    ],
+                }
+
+                def command(argv, **kwargs):
+                    kwargs["stdout"].write(b"Fixture report\n")
+                    if status == 124:
+                        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                    return subprocess.CompletedProcess(argv, status)
+
+                report_dir = Path(temporary)
+                with (patch("src.publication.shutil.which", return_value="/fixture/agents-cli"),
+                      patch("src.publication._request", side_effect=[fresh, fresh, session]) as request,
+                      patch("src.publication.subprocess.run", side_effect=command) as run,
+                      patch("src.publication.sys.stdout")):
+                    if valid:
+                        _recommend(self.repo, report_dir)
+                    else:
+                        with self.assertRaises(PublicationError) as error:
+                            _recommend(self.repo, report_dir)
+                        self.assertEqual(error.exception.status, status or 1)
+                    self.assertEqual(request.call_count, 3)
+                    self.assertTrue(request.call_args_list[0].kwargs["create"])
+                    self.assertTrue(request.call_args_list[1].args[0].endswith("/fixture-session"))
+                    self.assertEqual(request.call_args_list[1], request.call_args_list[2])
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.kwargs["timeout"], 125)
+                metadata = json.loads((report_dir / "metadata.json").read_text())
+                self.assertEqual(metadata["recommendation_completed"], valid)
+                self.assertEqual(metadata["model_call_count"], 2)
+                self.assertEqual(metadata["token_counts"]["total"], 8777 if finish_reason else None)
+                self.assertEqual(metadata["failure_reason"], None if valid else (
+                    "timeout" if status == 124 else "output_limit"))
+                self.assertEqual((report_dir / "review.log").read_text(), "Fixture report\n")
+
+    def test_incomplete_recommendation_stops_before_selection_or_publication(self) -> None:
+        self.published_feature(publish=False)
+        before = self.state()
+        args = ["publication", str(self.repo), "--report-dir", str(self.base), "--pr"]
+        with (patch("sys.argv", args), patch("sys.stdin.isatty", return_value=True),
+              patch("builtins.input", side_effect=["origin", ""]) as prompt,
+              patch("src.publication.GitHub", return_value=self.client),
+              patch("src.publication._recommend", side_effect=PublicationError("Unverified report.")) as review,
+              patch("src.publication.execute") as execute_plan, patch("src.publication.execute_pr") as execute_pull,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            self.assertEqual(main(), 1)
+        review.assert_called_once()
+        self.assertEqual(prompt.call_count, 2)
+        execute_plan.assert_not_called()
+        execute_pull.assert_not_called()
+        self.assertEqual(self.state(), before)
 
     def test_wrapper_preserves_status_and_original_capture(self) -> None:
         stub = self.base / "uv"

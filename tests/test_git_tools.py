@@ -14,6 +14,11 @@ from src.fingerprint import fingerprint
 from src.security import filtered_text
 
 
+def _github_signature_fixture() -> str:
+    """Return a deliberately repetitive non-functional signature for filter tests."""
+    return "ghp_" + "a" * 32
+
+
 class RepositoryTests(unittest.TestCase):
     """Check local authorisation, bounded inspection and Git read-only behaviour."""
 
@@ -131,17 +136,64 @@ class RepositoryTests(unittest.TestCase):
         self.assertFalse(self.inspect()["success"])
         self.assertFalse(marker.exists())
 
+    def test_vscode_merge_base_is_inert_branch_metadata(self) -> None:
+        marker = self.directory / "editor-value-ran"
+        branches = ("ai-proj/live-kubernetes-integration", "ai-proj/branch-pr-management",
+                    "feature/nested/change.v2")
+        for branch in branches:
+            self.git("config", f"branch.{branch}.vscode-merge-base", f"!touch {marker}")
+        self.git("switch", "-c", branches[0])
+        before = self.snapshot()
+        result = self.inspect()
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["branch"], branches[0])
+        self.assertIsNone(result["upstream"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_unsupported_config_is_rejected_with_safe_key_labels(self) -> None:
+        marker = self.directory / "helper-ran"
+        token = _github_signature_fixture()
+        cases = {
+            "alias.run": "alias.run",
+            "credential.helper": "credential.helper",
+            "core.fsmonitor": "core.fsmonitor",
+            "core.worktree": "core.worktree",
+            "include.path": "include.path",
+            "includeif.onbranch:main.path": "[withheld key]",
+            "url.https://other.invalid/.insteadof": "[withheld key]",
+            "branch.ai-proj/fixture.vscode-merge-base-extra": "branch.ai-proj/fixture.vscode-merge-base-extra",
+            "branch.ai-proj/fixture.description": "branch.ai-proj/fixture.description",
+            "branch.ai-proj//fixture.vscode-merge-base": "branch.ai-proj//fixture.vscode-merge-base",
+            "branch.ai-proj/.hidden.vscode-merge-base": "branch.ai-proj/.hidden.vscode-merge-base",
+            "branch.ai-proj/fixture.lock.vscode-merge-base": "branch.ai-proj/fixture.lock.vscode-merge-base",
+            f"branch.{token}.description": "[withheld key]",
+            f"branch.{'a' * 100}.description": "[withheld key]",
+        }
+        config = self.repo / ".git" / "config"
+        original = config.read_bytes()
+        for key, label in cases.items():
+            with self.subTest(key=label):
+                config.write_bytes(original)
+                self.git("config", "--file", str(config), key, f"!touch {marker} {token}")
+                with self.assertRaises(git_tools.UnsupportedGitConfig) as rejected:
+                    git_tools._verify_metadata(self.repo, monotonic() + 5)
+                self.assertEqual(rejected.exception.key_label, label)
+                self.assertEqual(str(rejected.exception), "Repository has unsupported Git configuration")
+                self.assertFalse(marker.exists())
+        self.assertEqual(git_tools.UnsupportedGitConfig(b"branch.test\x1b.description").key_label, "[withheld key]")
+
     def test_inherited_git_environment_is_ignored(self) -> None:
         with patch.dict(os.environ, {"GIT_DIR": "/missing", "GIT_EXTERNAL_DIFF": "/missing"}):
             self.assertTrue(self.inspect()["success"])
 
     def test_secret_content_and_filename_are_withheld(self) -> None:
-        token = "ghp_" + "a" * 32
+        token = _github_signature_fixture()
         self.write("main.txt", f"token: {token}\n")
         self.git("add", "main.txt")
         self.write("main.txt", "ready\n")
         self.write(f"check-{token}.txt", "example")
-        self.write("cloud.json", '{"private_key": "fixture"}')
+        self.write("cloud.json", '{"private_key": "placeholder"}')
         self.write("private.pem", "redaction fixture")
         self.write("reports/k8s.yaml", "kind: Secret\ndata:\n  example: eHl6\n")
         result = self.inspect()
@@ -150,7 +202,10 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotIn("redaction fixture", json.dumps(result))
         self.assertNotIn("eHl6", json.dumps(result))
         self.assertTrue(all("evidence" not in item for item in result["changes"]))
-        self.assertIsNone(filtered_text(b"-----BEGIN PRIVATE KEY-----\nfixture")[0])
+        # A correctly framed text block with a payload that cannot decode to a key.
+        pem_label = "PRIVATE KEY"
+        specimen = f"-----BEGIN {pem_label}-----\nnot-base64!\n-----END {pem_label}-----"
+        self.assertIsNone(filtered_text(specimen.encode())[0])
 
     def test_size_entry_and_pipe_limits(self) -> None:
         self.write("main.txt", "x" * (git_tools.MAX_FILE + 1))

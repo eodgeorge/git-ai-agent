@@ -1,6 +1,6 @@
 """Authorise Git reviews locally and let Gemini select read-only inspection."""
 
-from asyncio import get_running_loop
+from asyncio import CancelledError, get_running_loop
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from typing import Any
@@ -12,7 +12,10 @@ from google.adk.models.google_llm import Gemini
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 
-from src.acceptance_session import COMPLETION_KEY
+from src.acceptance_session import (
+    COMPLETION_KEY, MAX_MODEL_CALLS, MAX_OUTPUT_TOKENS, METADATA_KEY, MODEL,
+    THINKING_LEVEL, TOKEN_FIELDS,
+)
 from src.git_tools import InspectionError, _authorise, git_status
 from src.publication_repo import inspection_for_publication
 
@@ -33,6 +36,11 @@ Distinguish staged and unstaged changes to the same file. Suggest a concise
 imperative commit message when evidence permits and state which changes it
 describes. If evidence is insufficient or the tree is clean, say so.
 If the evidence says Git is uninitialised, propose initialisation on main with approval.
+Keep the final recommendation to roughly 300–500 words when evidence warrants
+that length. Group related changes and give specific evidence for each staging
+decision or group. Summarize withheld or omitted evidence and its limits.
+Avoid reproducing the inventory or quoting lengthy excerpts. Make no claims
+about validation or publication readiness without evidence.
 Require human review before any Git write or publication.
 """.strip()
 
@@ -40,6 +48,29 @@ Require human review before any Git write or publication.
 def _local_response(message: str) -> LlmResponse:
     """Return a local response for a request that cannot produce a report."""
     return LlmResponse(content=types.Content(role="model", parts=[types.Part(text=message)]))
+
+
+def _record_metadata(context: CallbackContext, review: dict, failure: str | None = None) -> None:
+    """Save safe facts before ADK replaces or drops the original response."""
+    calls = review.get("calls")
+    if calls is None:
+        return
+    context.state[METADATA_KEY] = {
+        "calls": [{"finish_reason": call["finish_reason"], "token_counts": dict(call["token_counts"]),
+                   "usage_complete": call["usage_complete"]} for call in calls],
+        "inspection": review["inspection"],
+        "tools": ["inspect_repository"] if review["started"] else [],
+        "failure": failure,
+    }
+
+
+def _begin_call(review: dict) -> None:
+    """Allocate one record per permitted model attempt."""
+    review["calls"].append({
+        "finish_reason": None, "token_counts": dict.fromkeys(TOKEN_FIELDS),
+        "partial": False, "done": False, "unexpected_tool": False, "failure": None,
+        "usage_complete": False,
+    })
 
 
 async def authorise_request(
@@ -62,13 +93,20 @@ async def authorise_request(
         except (OSError, RuntimeError, ValueError):
             LOGGER.warning("Repository authorisation failed")
             return _local_response("Repository path is inaccessible.")
-        metadata[_REVIEW] = {"path": path, "started": False, "publication": publication}
+        review = {"path": path, "started": False, "publication": publication,
+                  "inspection": "not_started", "calls": []}
+        metadata[_REVIEW] = review
+        _begin_call(review)
         llm_request.contents = [request]
         return None
 
     review = metadata[_REVIEW]
     if not review.get("success"):
+        _record_metadata(callback_context, review, "inspection_failed")
         return _local_response(review.get("error", _NO_EVIDENCE))
+    if len(review["calls"]) >= MAX_MODEL_CALLS:
+        _record_metadata(callback_context, review, "call_limit")
+        return _local_response("The report did not complete after inspection.")
     # Keep the native function call and its response, including thought signatures.
     exchange = llm_request.contents[-2:]
     if (
@@ -79,7 +117,9 @@ async def authorise_request(
                    for part in exchange[1].parts or ())
     ):
         LOGGER.warning("Current inspection exchange was missing from the model request")
+        _record_metadata(callback_context, review, "inspection_failed")
         return _local_response(_NO_EVIDENCE)
+    _begin_call(review)
     llm_request.contents = [request, *exchange]
     llm_request.config.tools = None
     llm_request.config.tool_config = None
@@ -92,51 +132,132 @@ async def inspect_repository(tool_context: ToolContext) -> dict[str, Any]:
     if review is None or review["started"]:
         return {"success": False, "error": "Inspection requires a new authorised request."}
     review["started"] = True
+    review["inspection"] = "started"
     # The inspector rechecks the allowlist and Git root before collecting evidence.
     # A dedicated worker is joined here instead of at event-loop shutdown.
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        inspector = inspection_for_publication if review["publication"] else git_status
-        evidence = await get_running_loop().run_in_executor(worker, inspector, review["path"])
-    review["success"] = evidence["success"]
-    if not evidence["success"]:
-        review["error"] = evidence["error"]
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            inspector = inspection_for_publication if review["publication"] else git_status
+            evidence = await get_running_loop().run_in_executor(worker, inspector, review["path"])
+    except Exception:
+        LOGGER.warning("Repository inspection could not complete")
+        evidence = {"success": False, "error": "Repository inspection could not complete."}
+    review["success"] = evidence.get("success") is True
+    review["inspection"] = "succeeded" if review["success"] else "failed"
+    if not review["success"]:
+        review["error"] = evidence.get("error", _NO_EVIDENCE)
+    _record_metadata(tool_context, review, None if review["success"] else "inspection_failed")
     return evidence
+
+
+def _failure(response: LlmResponse, *, final: bool) -> str | None:
+    """Interpret SDK completion and error fields without retaining backend text."""
+    if response.interrupted:
+        return "interrupted"
+    if (response.finish_reason == types.FinishReason.MAX_TOKENS
+            or response.error_code == types.FinishReason.MAX_TOKENS):
+        return "output_limit"
+    parts = response.content.parts if response.content else ()
+    visible = any(part.text and part.text.strip() and not part.thought for part in parts or ())
+    if response.finish_reason not in (None, types.FinishReason.STOP):
+        return "invalid_finish_reason"
+    if response.error_code == "MODEL_RETURNED_NO_CONTENT":
+        return "empty_response"
+    if response.error_code or response.error_message:
+        return "model_error"
+    if final:
+        if response.finish_reason is None:
+            return "missing_finish_reason"
+        if not visible or response.content.role != "model":
+            return "empty_response"
+    return None
 
 
 def require_evidence(
     callback_context: CallbackContext, llm_response: LlmResponse,
 ) -> LlmResponse | None:
-    """Allow one argument-free inspection call before accepting a model report."""
+    """Discard streaming fragments and authenticate the assembled tool call or report."""
     review = callback_context.custom_metadata.get(_REVIEW, {})
+    final = review.get("success") is True
     calls = llm_response.get_function_calls()
+    attempts = review.get("calls")
+    call = attempts[-1] if attempts else None
+    failure = _failure(llm_response, final=final and not llm_response.partial)
+    if call is not None:
+        reason = llm_response.finish_reason
+        if isinstance(reason, types.FinishReason):
+            call["finish_reason"] = reason.value
+        if usage := llm_response.usage_metadata:
+            for key, name in TOKEN_FIELDS.items():
+                if (value := getattr(usage, name)) is not None:
+                    call["token_counts"][key] = value
+        call["unexpected_tool"] |= final and bool(calls)
+        call["failure"] = call["failure"] or failure
+        failure = call["failure"] or ("unexpected_tool_call" if call["unexpected_tool"] else None)
     if llm_response.partial:
-        # ADK delivers the assembled response separately. Wait for that event.
-        return llm_response.model_copy(update={"content": None})
-    if review.get("success"):
-        parts = llm_response.content.parts if llm_response.content else None
-        if (
-            calls or llm_response.finish_reason != types.FinishReason.STOP
-            or llm_response.error_code or llm_response.error_message or llm_response.interrupted
-            or not any(part.text and part.text.strip() and not part.thought for part in parts or ())
-        ):
+        if call is not None:
+            call["partial"] = True
+        return llm_response.model_copy(update={"content": None, "error_code": None, "error_message": None})
+
+    if final and calls and failure in (None, "empty_response"):
+        failure = "unexpected_tool_call"
+    if call is not None:
+        call["done"] = True
+        call["usage_complete"] = failure not in {"interrupted", "model_error"} and (
+            llm_response.usage_metadata is not None or llm_response.finish_reason is not None
+        )
+    if final:
+        _record_metadata(callback_context, review, failure)
+        if failure:
             return _local_response("The report did not complete after inspection.")
         callback_context.state[COMPLETION_KEY] = True
-        return None
+        # Deliver only visible text from the SDK's assembled response.
+        parts = [part for part in llm_response.content.parts if part.text and not part.thought]
+        return llm_response.model_copy(update={"content": types.Content(role="model", parts=parts)})
     if (
-        len(calls) == 1 and calls[0].name == inspect_repository.__name__
+        not failure and len(calls) == 1 and calls[0].name == inspect_repository.__name__
         and not calls[0].args and not review.get("started")
     ):
-        # Emit the function call alone so unsupported prose cannot precede evidence.
-        parts = [part for part in llm_response.content.parts if part.function_call or part.thought]
+        _record_metadata(callback_context, review)
+        # Preserve the native function call and its required thought signature.
+        parts = [part for part in llm_response.content.parts if part.function_call]
         return llm_response.model_copy(update={"content": types.Content(role="model", parts=parts)})
+    _record_metadata(callback_context, review, failure or ("unexpected_tool_call" if calls else "inspection_failed"))
     return _local_response(_NO_EVIDENCE)
+
+
+def model_failed(
+    callback_context: CallbackContext, llm_request: LlmRequest, error: BaseException,
+) -> LlmResponse:
+    """Record an SDK exception without including its potentially sensitive text."""
+    review = callback_context.custom_metadata.get(_REVIEW, {})
+    failure = "interrupted" if isinstance(error, CancelledError) else "model_error"
+    if attempts := review.get("calls"):
+        attempts[-1]["done"] = True
+        failure = attempts[-1]["failure"] or failure
+        attempts[-1]["failure"] = failure
+    _record_metadata(callback_context, review, failure)
+    return _local_response("The report did not complete after inspection." if review.get("success") else _NO_EVIDENCE)
+
+
+def finish_review(callback_context: CallbackContext) -> types.Content | None:
+    """Close an invocation whose model stream ended without an assembled response."""
+    review = callback_context.custom_metadata.get(_REVIEW, {})
+    attempts = review.get("calls")
+    if attempts and not attempts[-1]["done"]:
+        call = attempts[-1]
+        failure = call["failure"] or ("interrupted" if call["partial"] else "empty_response")
+        _record_metadata(callback_context, review, failure)
+        message = "The report did not complete after inspection." if review.get("success") else _NO_EVIDENCE
+        return _local_response(message).content
+    return None
 
 
 root_agent = LlmAgent(
     name="git_agent",
     description="Read-only local Git review. Send an authorised absolute repository path.",
     model=Gemini(
-        model="gemini-3.8-flash",
+        model=MODEL,
         client_kwargs={
             "enterprise": True,
             "http_options": types.HttpOptions(timeout=45_000),
@@ -147,7 +268,10 @@ root_agent = LlmAgent(
     tools=[inspect_repository],
     before_model_callback=authorise_request,
     after_model_callback=require_evidence,
+    on_model_error_callback=model_failed,
+    after_agent_callback=finish_review,
     generate_content_config=types.GenerateContentConfig(
-        max_output_tokens=2048, temperature=0.1,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel(THINKING_LEVEL)),
     ),
 )

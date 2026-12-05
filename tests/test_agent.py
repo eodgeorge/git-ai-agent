@@ -14,7 +14,7 @@ from google.adk.runners import InMemoryRunner
 from google.genai import types
 
 from git_agent.agent import require_evidence, root_agent
-from src.acceptance_session import COMPLETION_KEY, completed_review
+from src.acceptance_session import COMPLETION_KEY, completed_review, review_metadata
 from src import git_tools
 
 
@@ -32,7 +32,7 @@ class AgentTests(IsolatedAsyncioTestCase):
             env=git_tools._GIT_ENV, check=True, capture_output=True,
         )
         (self.repo / "notes.txt").write_text("Synthetic lab finding\n")
-        self.secret = "fixture-token-value"
+        self.secret = "YOUR_TOKEN"
         (self.repo / "settings.txt").write_text(f"token: {self.secret}\n")
         self.allowlist = self.base / "repositories.json"
         self.allowlist.write_text(json.dumps([str(self.repo)]))
@@ -59,6 +59,121 @@ class AgentTests(IsolatedAsyncioTestCase):
                 run_config=RunConfig(max_llm_calls=2),
             )
         ]
+
+    async def session_document(self) -> dict:
+        """Read the persisted ADK view consumed by publication verification."""
+        session = await self.runner.session_service.get_session(
+            app_name="git_agent", user_id="fixture", session_id=self.session.id,
+        )
+        return session.model_dump(by_alias=True, mode="json", exclude_none=True)
+
+    def test_model_configuration_and_attempt_budget(self) -> None:
+        self.assertEqual(root_agent.model.model, "gemini-3.8-flash")
+        self.assertTrue(root_agent.model.client_kwargs["enterprise"])
+        self.assertEqual(root_agent.model.client_kwargs["http_options"].timeout, 45_000)
+        self.assertEqual(root_agent.model.retry_options.attempts, 1)
+        self.assertEqual(root_agent.generate_content_config.max_output_tokens, 4096)
+        self.assertIsNone(root_agent.generate_content_config.temperature)
+        self.assertEqual(root_agent.generate_content_config.thinking_config.thinking_level, types.ThinkingLevel.LOW)
+
+    async def test_assembled_stop_report_preserves_usage_without_counting_partials(self) -> None:
+        calls = 0
+
+        async def mock_model(_model, request, stream=False):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield LlmResponse(
+                    content=types.ModelContent(parts=[
+                        types.Part.from_function_call(name="inspect_repository", args={})]),
+                    finish_reason=types.FinishReason.STOP,
+                    usage_metadata=types.GenerateContentResponseUsageMetadata(
+                        prompt_token_count=250, candidates_token_count=10, thoughts_token_count=55,
+                        total_token_count=315))
+            else:
+                usage = types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=6000, candidates_token_count=212, thoughts_token_count=72,
+                    total_token_count=6284)
+                for fragment in ("Review ", "the notes.", "the notes."):
+                    yield LlmResponse(content=types.ModelContent(parts=[types.Part(text=fragment)]),
+                                      partial=True, usage_metadata=usage)
+                yield LlmResponse(
+                    content=types.ModelContent(parts=[types.Part(text="hidden thought", thought=True),
+                                                      types.Part(text="Review the notes.")]),
+                    partial=False, usage_metadata=usage, finish_reason=types.FinishReason.STOP)
+
+        with (patch.object(Gemini, "generate_content_async", mock_model),
+              patch("git_agent.agent.git_status", return_value={"success": True})):
+            events = await self.ask(self.repo)
+        self.assertEqual(calls, 2)
+        text = [part.text for event in events for part in (event.content.parts if event.content else [])
+                if part.text]
+        self.assertEqual(text, ["Review the notes."])
+        document = await self.session_document()
+        self.assertTrue(completed_review(document, "Review the notes."))
+        metadata = review_metadata(document, verified=True)
+        self.assertEqual(metadata["inspection_status"], "succeeded")
+        self.assertEqual(metadata["model_call_count"], 2)
+        self.assertEqual(metadata["tools_invoked"], ["inspect_repository"])
+        self.assertEqual(metadata["token_counts"], {
+            "prompt": 6250, "candidate_output": 222, "thinking": 127, "total": 6599,
+        })
+        self.assertEqual([entry["finish_reason"] for entry in metadata["model_calls"]], ["STOP", "STOP"])
+        self.assertIsNone(metadata["failure_reason"])
+        self.assertNotIn("hidden thought", json.dumps(metadata))
+
+    async def test_failed_reports_capture_original_reason_and_available_usage(self) -> None:
+        visible = types.ModelContent(parts=[types.Part(text="Unverified draft")])
+        cases = (
+            ("output_limit", LlmResponse(content=visible, finish_reason=types.FinishReason.MAX_TOKENS)),
+            ("missing_finish_reason", LlmResponse(content=visible)),
+            ("invalid_finish_reason", LlmResponse(content=visible, finish_reason=types.FinishReason.SAFETY)),
+            ("empty_response", LlmResponse(finish_reason=types.FinishReason.STOP)),
+            ("interrupted", LlmResponse(content=visible, interrupted=True, finish_reason=types.FinishReason.STOP)),
+            ("interrupted", LlmResponse(content=visible, partial=True)),
+            ("model_error", LlmResponse(error_code="UPSTREAM", error_message=self.secret)),
+            ("model_error", RuntimeError(self.secret)),
+            ("unexpected_tool_call", LlmResponse(
+                content=types.ModelContent(parts=[types.Part.from_function_call(
+                    name="inspect_repository", args={})]), finish_reason=types.FinishReason.STOP)),
+        )
+        for reason, result in cases:
+            with self.subTest(reason=reason, result_type=type(result).__name__):
+                self.session = await self.runner.session_service.create_session(app_name="git_agent", user_id="fixture")
+                count = 0
+
+                async def mock_model(_model, request, stream=False):
+                    nonlocal count
+                    count += 1
+                    if count == 1:
+                        yield LlmResponse(
+                            content=types.ModelContent(parts=[
+                                types.Part.from_function_call(name="inspect_repository", args={})]),
+                            finish_reason=types.FinishReason.STOP)
+                    elif isinstance(result, Exception):
+                        raise result
+                    else:
+                        yield result.model_copy(update={"usage_metadata":
+                            types.GenerateContentResponseUsageMetadata(candidates_token_count=103)})
+
+                with (patch.object(Gemini, "generate_content_async", mock_model),
+                      patch("git_agent.agent.git_status", return_value={"success": True}) as inspect):
+                    events = await self.ask(self.repo)
+                    inspect.assert_called_once()
+                self.assertEqual(count, 2)
+                self.assertFalse(any(event.actions.state_delta.get(COMPLETION_KEY) for event in events))
+                document = await self.session_document()
+                self.assertFalse(completed_review(document, "Unverified draft"))
+                metadata = review_metadata(document, verified=False)
+                self.assertEqual(metadata["failure_reason"], reason)
+                self.assertEqual(metadata["model_call_count"], 2)
+                self.assertIsNone(metadata["token_counts"]["candidate_output"])
+                self.assertIsNone(metadata["token_counts"]["total"])
+                latest = metadata["model_calls"][-1]
+                self.assertEqual(latest["finish_reason"], getattr(result, "finish_reason", None))
+                self.assertEqual(latest["token_counts"]["candidate_output"],
+                                 None if isinstance(result, Exception) else 103)
+                self.assertNotIn(self.secret, json.dumps(metadata))
 
     async def test_autonomous_inspection_and_final_report(self) -> None:
         requests = []
@@ -142,6 +257,10 @@ class AgentTests(IsolatedAsyncioTestCase):
             git.assert_not_called()
         self.assertIn("not authorised", events[-1].content.parts[0].text)
         self.assertNotIn(COMPLETION_KEY, events[-1].actions.state_delta)
+        metadata = review_metadata(await self.session_document(), verified=False)
+        self.assertEqual(metadata["inspection_status"], "failed")
+        self.assertEqual(metadata["failure_reason"], "inspection_failed")
+        self.assertEqual(metadata["model_call_count"], 1)
 
     def test_partial_and_truncated_reports_do_not_complete(self) -> None:
         text = types.Content(role="model", parts=[types.Part(text="Incomplete report")])

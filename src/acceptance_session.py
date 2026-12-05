@@ -8,7 +8,99 @@ from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 COMPLETION_KEY = "git_ai_review_completed"
-_SESSION_URL = "http://127.0.0.1:8080/apps/git_agent/users/cli-user/sessions"
+METADATA_KEY = "git_ai_review_metadata"
+MODEL = "gemini-3.8-flash"
+THINKING_LEVEL = "LOW"
+MAX_OUTPUT_TOKENS = 4096
+MAX_MODEL_CALLS = 2
+TOKEN_FIELDS = {
+    "prompt": "prompt_token_count",
+    "candidate_output": "candidates_token_count",
+    "thinking": "thoughts_token_count",
+    "total": "total_token_count",
+}
+FAILURES = {
+    "output_limit": "The model reported that it reached its output limit.",
+    "missing_finish_reason": "The model did not supply a completion reason.",
+    "invalid_finish_reason": "The model supplied a completion reason other than STOP.",
+    "interrupted": "The model response was interrupted.",
+    "empty_response": "The model returned no visible recommendation text.",
+    "unexpected_tool_call": "The model requested an unexpected tool call.",
+    "model_error": "The model request failed.",
+    "inspection_failed": "A successful repository inspection could not be verified.",
+    "call_limit": "The review reached the two-call limit.",
+    "session_lost": "The local server lost the verified session before invocation. Keep the same server running and start a fresh publication plan.",
+    "execution_error": "The local recommendation command failed.",
+    "timeout": "The local recommendation command timed out.",
+    "verification_failed": "The recommendation could not be verified against the local session.",
+}
+
+
+def review_metadata(session: dict, *, verified: bool, failure: str | None = None) -> dict:
+    """Select safe per-attempt facts from the existing verification response."""
+    events = session.get("events")
+    events = events if isinstance(events, list) else []
+    latest = next((event.get("invocationId") for event in reversed(events)
+                   if isinstance(event, dict) and event.get("invocationId")), None)
+    snapshot = next((
+        item for event in reversed(events)
+        if isinstance(event, dict) and event.get("author") == "git_agent" and not event.get("partial")
+        and latest and event.get("invocationId") == latest
+        and isinstance(actions := event.get("actions"), dict)
+        and isinstance(delta := actions.get("stateDelta"), dict)
+        and isinstance(item := delta.get(METADATA_KEY), dict)
+    ), {})
+    raw_calls = snapshot.get("calls")
+    calls = []
+    if isinstance(raw_calls, list) and len(raw_calls) <= MAX_MODEL_CALLS and all(
+        isinstance(call, dict) for call in raw_calls
+    ):
+        for entry in raw_calls:
+            usage = entry.get("token_counts")
+            counts = {
+                field: value if type(value := usage.get(field) if isinstance(usage, dict) else None) is int
+                and value >= 0 else None
+                for field in TOKEN_FIELDS
+            }
+            reason = entry.get("finish_reason")
+            # The agent records only SDK enum values, never backend error messages.
+            if not isinstance(reason, str) or not reason.isascii() or not reason.replace("_", "").isupper()                     or not reason.replace("_", "").isalnum() or len(reason) > 64:
+                reason = None
+            calls.append({"finish_reason": reason, "token_counts": counts})
+    counted = isinstance(raw_calls, list) and len(calls) == len(raw_calls)
+    complete_usage = (
+        counted and all(entry.get("usage_complete") is True for entry in raw_calls)
+        and (verified or snapshot.get("failure") is not None
+             or snapshot.get("inspection") == "succeeded" and len(calls) == MAX_MODEL_CALLS)
+    )
+    recorded_failure = snapshot.get("failure")
+    tools = snapshot.get("tools")
+    inspection = snapshot.get("inspection")
+    return {
+        "model": MODEL,
+        "thinking_level": THINKING_LEVEL,
+        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_model_calls": MAX_MODEL_CALLS,
+        "model_call_count": len(calls) if counted else None,
+        "tools_invoked": ["inspect_repository"] if tools == ["inspect_repository"] else [] if tools == [] else None,
+        "model_calls": calls if counted else None,
+        "token_counts": {
+            field: sum(values) if complete_usage and values and all(value is not None for value in values) else None
+            for field in TOKEN_FIELDS
+            for values in ([call["token_counts"][field] for call in calls],)
+        },
+        "inspection_status": inspection if inspection in ("not_started", "started", "succeeded", "failed") else None,
+        "recommendation_completed": verified,
+        "failure_reason": None if verified else (
+            recorded_failure if isinstance(recorded_failure, str) and recorded_failure in FAILURES
+            else failure or "verification_failed"
+        ),
+    }
+ADK_URL = "http://127.0.0.1:8080"
+ADK_APP = "git_agent"
+# The installed Agents CLI ADK transport uses this fixed user for /run_sse.
+ADK_USER = "cli-user"
+_SESSION_URL = f"{ADK_URL}/apps/{ADK_APP}/users/{ADK_USER}/sessions"
 _MAX_RESPONSE = 2 * 1024 * 1024
 
 
@@ -43,15 +135,26 @@ def completed_review(session: dict, transcript: str | None = None) -> bool:
                    for part in content.get("parts") or [])
     ):
         return False
-    responses = [
-        part["functionResponse"]
-        for event in events[:-1]
-        if event.get("invocationId") == report["invocationId"]
-        and event.get("author") == "git_agent"
-        for part in (event.get("content") or {}).get("parts") or []
-        if part.get("functionResponse", {}).get("name") == "inspect_repository"
+    earlier = [
+        event for event in events[:-1] if event.get("invocationId") == report["invocationId"]
+        and event.get("author") == "git_agent" and not event.get("partial")
     ]
-    if len(responses) != 1 or (responses[0].get("response") or {}).get("success") is not True:
+    if any((event.get("actions") or {}).get("stateDelta", {}).get(COMPLETION_KEY) is True
+           for event in earlier):
+        return False
+    calls = [
+        part["functionCall"] for event in earlier
+        for part in (event.get("content") or {}).get("parts") or [] if "functionCall" in part
+    ]
+    if (len(calls) > 1 or any(call.get("name") != "inspect_repository" or call.get("args") for call in calls)
+            or any(part.get("functionCall") or part.get("functionResponse") for part in content["parts"])):
+        return False
+    responses = [
+        part["functionResponse"] for event in earlier
+        for part in (event.get("content") or {}).get("parts") or [] if "functionResponse" in part
+    ]
+    if (len(responses) != 1 or responses[0].get("name") != "inspect_repository"
+            or (responses[0].get("response") or {}).get("success") is not True):
         return False
     if transcript is None:
         return True
