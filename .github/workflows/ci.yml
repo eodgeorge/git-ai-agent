@@ -1,0 +1,90 @@
+name: Validate Git AI Agent
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: '1.17.2'
+          terraform_wrapper: false
+      - name: Validate and write commit-bound evidence
+        shell: bash
+        run: |
+          set -uo pipefail
+          umask 077
+          cd "$GITHUB_WORKSPACE"
+          evidence="$RUNNER_TEMP/git-ai-evidence.json"
+          commit=$(git rev-parse HEAD) || exit 1
+          printf '{"commit":"%s","results":[]}\n' "$commit" > "$evidence" || exit 1
+          failed=0
+          check() {
+            local label=$1 status=passed
+            shift
+            if ! "$@" >"$RUNNER_TEMP/validation.log" 2>&1; then
+              status=failed
+              failed=1
+            fi
+            printf '%s %s\n' "$label" "$status"
+            jq --arg test "$label" --arg status "$status" \
+              '.results += [{test:$test,status:$status}]' "$evidence" > "$evidence.tmp" || exit 1
+            mv "$evidence.tmp" "$evidence" || exit 1
+          }
+          skip() {
+            jq --arg test "$1" '.results += [{test:$test,status:"not_run"}]' "$evidence" > "$evidence.tmp" || exit 1
+            mv "$evidence.tmp" "$evidence" || exit 1
+          }
+          if python3.12 -m venv "$RUNNER_TEMP/uv" &&
+              "$RUNNER_TEMP/uv/bin/pip" install uv==0.13.10 >"$RUNNER_TEMP/validation.log" 2>&1 &&
+              "$RUNNER_TEMP/uv/bin/uv" sync --locked >"$RUNNER_TEMP/validation.log" 2>&1; then
+            check 'Python regression suite' "$RUNNER_TEMP/uv/bin/uv" run --no-sync python -m unittest discover -s tests -v
+          else
+            echo "Locked dependency setup failed."
+            skip 'Python regression suite'
+            failed=1
+          fi
+          check 'Terraform formatting' terraform fmt -check -recursive deployment
+          for root in state-bootstrap identity-bootstrap terraform; do
+            if terraform -chdir="deployment/$root" init -input=false -backend=false -lockfile=readonly >"$RUNNER_TEMP/validation.log" 2>&1; then
+              check "Terraform validation $root" terraform -chdir="deployment/$root" validate
+              if compgen -G "deployment/$root/*.tftest.hcl" >/dev/null; then
+                check "Terraform mocked plans $root" terraform -chdir="deployment/$root" test
+              fi
+            else
+              printf 'Terraform initialization failed for %s.\n' "$root"
+              skip "Terraform validation $root"
+              if compgen -G "deployment/$root/*.tftest.hcl" >/dev/null; then
+                skip "Terraform mocked plans $root"
+              fi
+              failed=1
+            fi
+          done
+          check 'Docker build' docker build --platform linux/amd64 -t git-ai-agent:ci .
+          if docker image inspect git-ai-agent:ci >/dev/null 2>&1; then
+            check 'Network disabled container smoke' bash deployment/smoke.sh git-ai-agent:ci
+          else
+            skip 'Network disabled container smoke'
+          fi
+          rm -f "$RUNNER_TEMP/validation.log"
+          exit "$failed"
+      - name: Upload bounded validation evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: git-ai-validation
+          path: ${{ runner.temp }}/git-ai-evidence.json
+          if-no-files-found: error
+          retention-days: 7

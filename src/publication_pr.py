@@ -3,11 +3,14 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
 import re
 
+from .git_tools import InspectionError
 from .publication_remote import Destination, GitHub, existing_slug, github_slug, remote_config
 from .publication_repo import PublicationError, RepositoryState, git_read, oid, repository_state, validate_branch
-from .security import has_secret
+from .security import has_secret, path_finding
 
 
 @dataclass(frozen=True)
@@ -91,11 +94,93 @@ def _remote_state(client: GitHub, state: RepositoryState, destination: Destinati
     return base_commit
 
 
+@dataclass(frozen=True)
+class TestEvidence:
+    """Operator assertions associated with one exact published commit."""
+
+    commit: str
+    results: tuple[tuple[str, str], ...]
+
+
+def read_test_evidence(path: Path, head: str | None) -> TestEvidence:
+    """Read bounded evidence metadata without importing logs or trusting test outcomes."""
+    try:
+        with path.open("rb") as source:
+            raw = source.read(16_385)
+        if len(raw) > 16_384:
+            raise ValueError("Evidence exceeds its byte limit.")
+        data = json.loads(raw)
+    except (OSError, ValueError, RecursionError) as error:
+        raise PublicationError("Test evidence must be a readable JSON file within 16 KiB.") from error
+    if not isinstance(data, dict) or set(data) != {"commit", "results"}:
+        raise PublicationError("Test evidence must contain exactly commit and results.")
+    if head is None or data["commit"] != head:
+        raise PublicationError("Test evidence is stale or does not match the exact feature commit.")
+    entries = data["results"]
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 20:
+        raise PublicationError("Provide between one and twenty test results.")
+    results = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"test", "status"}:
+            raise PublicationError("Each evidence entry requires only test and status.")
+        name, status = entry["test"], entry["status"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()/+-]{0,95}", name)
+                or has_secret(name) or name in results or status not in ("passed", "failed", "not_run")):
+            raise PublicationError("Evidence contains an invalid test label or status.")
+        results[name] = status
+    return TestEvidence(head, tuple(results.items()))
+
+
+def _description(repo: Path, head: str, base: str, purpose: str, test_evidence: TestEvidence | None) -> str:
+    """Summarise the committed comparison and independently run a read-only Git check."""
+    try:
+        common = oid(git_read(repo, ("merge-base", base, head), 128).decode().strip())
+        changes = git_read(repo, ("diff", "--name-status", "-z", "--no-renames",
+                                  "--no-ext-diff", "--no-textconv", common, head, "--"))
+    except InspectionError as error:
+        raise PublicationError("PR comparison objects are unavailable locally. Verify the approved base and replan.") from error
+    fields = changes.rstrip(b"\0").split(b"\0") if changes else []
+    if not fields or len(fields) % 2:
+        raise PublicationError("The local committed PR comparison could not be verified.")
+    labels = {b"A": "Add", b"D": "Remove", b"M": "Update", b"T": "Change type of"}
+    entries = []
+    omitted = 0
+    for status, raw_path in zip(fields[::2], fields[1::2]):
+        path = os.fsdecode(raw_path)
+        if (status not in labels or not re.fullmatch(r"[A-Za-z0-9_./-]{1,160}", path)
+                or has_secret(path) or path_finding(path) or len(entries) >= 12):
+            omitted += 1
+            continue
+        entries.append(f"- {labels[status]} `{path}`")
+    if omitted:
+        entries.append(f"- {omitted} additional paths omitted from this summary.")
+    try:
+        git_read(repo, ("diff", "--check", "--no-ext-diff", "--no-textconv", common, head, "--"))
+    except InspectionError:
+        whitespace = "Git whitespace check did not pass or could not be completed."
+    else:
+        whitespace = "Git whitespace check passed on the committed comparison."
+    validation = "- Application tests were not run by this workflow."
+    if test_evidence is None:
+        validation += " No external test evidence was supplied."
+    else:
+        statuses = {"passed": "passed", "failed": "failed", "not_run": "not run"}
+        validation += "\n\nOperator-supplied application test outcomes, independently unverified:"
+        validation += "".join(f"\n- {name}: {statuses[result]}" for name, result in test_evidence.results)
+    return (f"## Purpose\n{purpose}\n\n## Changes\n" + "\n".join(entries)
+            + f"\n\n## Validation\n- {whitespace}\n"
+            f"{validation}\n"
+            f"- Verified head `{head}` against base `{base}`.")
+
+
 def make_pr_plan(
     client: GitHub, state: RepositoryState, destination: Destination, base: str,
+    *, test_evidence: TestEvidence | None = None,
 ) -> PullRequestPlan | PullRequest:
     """Verify a published comparison and produce a deterministic PR payload."""
     validate_branch(base)
+    if test_evidence is not None and test_evidence.commit != state.head:
+        raise PublicationError("Test evidence is stale or does not match the exact feature commit.")
     base_commit = _remote_state(client, state, destination, base)
     assert state.head is not None
     existing = _open_pr(client, destination, state.branch, base)
@@ -113,9 +198,8 @@ def make_pr_plan(
     subject = git_read(state.repository, ("show", "-s", "--format=%s", state.head), 4096).decode().strip()
     match = re.fullmatch(r"ai-proj:[1-9][0-9]{0,17}-([A-Za-z0-9][A-Za-z0-9 .,_/()-]{0,78})", subject)
     title = match[1] if match and not has_secret(subject) else f"Publish feature commit {state.head[:12]}"
-    body = (f"Published commit `{state.head}` has changes relative to base commit "
-            f"`{base_commit}`. GitHub reports {comparison['ahead_by']} commit(s) ahead.\n\n"
-            "Validation evidence was not supplied to this workflow.")
+    purpose = match[1] if match and not has_secret(subject) else "Publish the committed feature changes listed below."
+    body = _description(state.repository, state.head, base_commit, purpose, test_evidence)
     return PullRequestPlan(str(state.repository), state.digest, destination, state.branch,
                            base, state.head, base_commit, title, body)
 

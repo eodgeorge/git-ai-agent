@@ -53,3 +53,7 @@ bash scripts/publish.sh "$REPOSITORY" --pr --base=main
 ```
 
 Omit `--pr` for branch publication alone. PR creation prompts for separate approval after the push. Use `--push-only` for an existing local commit and `--pr-only` for an already-published feature branch. Both recovery modes run without Gemini. Main bootstrap requires `--bootstrap-main` and an absent remote main branch. The CLI uses the existing Git identity and authenticated `gh` and captures private reports outside the target repository. [Publication workflow and limits](docs/publication_plan.md)
+
+## Cloud Run
+
+The hosted service reviews explicitly allowlisted public GitHub branches by immutable commit SHA in isolated temporary workspaces. The workstation retains its separate human-approved publication CLI. [Cloud Run build, deployment, verification, rollback and teardown](deployment/README.md)

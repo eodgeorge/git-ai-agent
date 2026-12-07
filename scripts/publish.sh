@@ -4,7 +4,7 @@ set -uo pipefail
 umask 077
 
 if [[ $# -lt 1 || "$1" != /* || "$1" == / || "$1" == /tmp ]]; then
-    printf 'Usage: bash scripts/publish.sh /absolute/authorised/project [--offline|--push-only|--pr-only] [--pr] [--base=BRANCH] [--bootstrap-main]\n' >&2
+    printf 'Usage: bash scripts/publish.sh /absolute/authorised/project [--offline|--push-only|--pr-only] [--pr] [--base=BRANCH] [--bootstrap-main] [--test-evidence=FILE]\n' >&2
     exit 2
 fi
 repository=$1
@@ -12,7 +12,7 @@ shift
 # The Python parser validates publication modes and branch names.
 for option in "$@"; do
     case "$option" in
-        --offline|--push-only|--pr-only|--pr|--base=*|--bootstrap-main) ;;
+        --offline|--push-only|--pr-only|--pr|--base=*|--bootstrap-main|--test-evidence=*) ;;
         *) printf 'Unsupported publication option. Use --base=BRANCH.\n' >&2; exit 2 ;;
     esac
 done
