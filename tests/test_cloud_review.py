@@ -36,9 +36,21 @@ class CloudReviewTests(TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_health_and_rejected_requests_never_run_a_worker(self) -> None:
+    def test_health_is_independent_of_review_configuration_and_execution(self) -> None:
+        with (patch.object(cloud_review, "configured_target") as target,
+              patch.object(cloud_review, "_run_worker") as worker,
+              patch.object(cloud_review, "compare") as compare_repository):
+            response = self.client.get("/health")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b'{"status":"ok"}')
+            self.assertEqual(self.client.get("/healthz").status_code, 404)
+            self.assertNotIn("/health", cloud_review.app.openapi()["paths"])
+            target.assert_not_called()
+            worker.assert_not_called()
+            compare_repository.assert_not_called()
+
+    def test_rejected_requests_never_run_a_worker(self) -> None:
         with patch.object(cloud_review, "_run_worker") as worker:
-            self.assertEqual(self.client.get("/healthz").status_code, 200)
             self.assertEqual(self.client.post("/review/unknown", params=QUERY).status_code, 404)
             for query in ({}, {"head": "main"}, {"head": ".."}, {"head": "https://other.invalid"},
                           {"head": [HEAD, HEAD]}, {**QUERY, "repository": "other/project"}):

@@ -16,7 +16,8 @@ assert shutil.which("git") is None and shutil.which("gh") is None
 root = "http://127.0.0.1:8080"
 for _ in range(30):
     try:
-        with urlopen(root + "/healthz", timeout=1) as response:
+        with urlopen(root + "/health", timeout=1) as response:
+            assert response.status == 200
             assert json.load(response) == {"status": "ok"}
         break
     except URLError:

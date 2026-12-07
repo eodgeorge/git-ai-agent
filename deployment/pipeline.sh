@@ -18,11 +18,13 @@ if [[ ${1:-} == health ]]; then
     fail "Invalid Cloud Run health verification inputs."
   printf 'header = "Authorization: Bearer %s"\n' "$HEALTH_TOKEN" > "$scratch/curl.conf"
   unset HEALTH_TOKEN
-  private "Authenticated Cloud Run health request failed." curl --config "$scratch/curl.conf" \
-    --silent --show-error --fail --retry 3 --max-time 20 --output "$scratch/health.json" "$SERVICE_URL/healthz"
-  jq -e '. == {"status":"ok"}' "$scratch/health.json" >/dev/null 2>&1 ||
+  status=$(curl --config "$scratch/curl.conf" --silent --show-error --fail --retry 3 \
+    --max-time 20 --output "$scratch/health.json" --write-out '%{http_code}' "$SERVICE_URL/health" \
+    2>"$scratch/operation.log") || fail "Authenticated Cloud Run health request failed."
+  [[ $status == 200 ]] || fail "Authenticated Cloud Run health request did not return HTTP 200."
+  jq -es '. == [{"status":"ok"}]' "$scratch/health.json" >/dev/null 2>&1 ||
     fail "Cloud Run health response did not match."
-  status=$(curl --silent --max-time 20 --output /dev/null --write-out '%{http_code}' "$SERVICE_URL/healthz") ||
+  status=$(curl --silent --max-time 20 --output /dev/null --write-out '%{http_code}' "$SERVICE_URL/health") ||
     fail "Anonymous Cloud Run health request could not be verified."
   [[ $status == 401 || $status == 403 ]] || fail "Cloud Run did not deny anonymous access."
   echo "Authenticated health and anonymous denial verified."
