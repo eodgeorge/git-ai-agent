@@ -41,3 +41,13 @@ repositories.local.json
 # Preserve acceptance test reports
 !/reports/
 !/reports/*.log
+
+# Local deployment state and inputs
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
+
+# Short-lived GitHub Actions federation credentials
+gha-creds-*.json

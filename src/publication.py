@@ -19,7 +19,7 @@ from .acceptance_session import (
 )
 from .git_tools import InspectionError, UnsupportedGitConfig, _GIT_ENV, GIT, _parts
 from .publication_remote import Destination, GitHub, destination_for, remote_config
-from .publication_pr import PullRequest, execute_pr, make_pr_plan
+from .publication_pr import PullRequest, TestEvidence, execute_pr, make_pr_plan, read_test_evidence
 from .publication_repo import (
     MAX_CONTENT, MAX_HISTORY, MAX_HISTORY_BYTES, MAX_HISTORY_OBJECTS,
     PublicationError, RepositoryState, changed_file, conversion_blocks, git_read, git_write, next_number,
@@ -622,9 +622,11 @@ def _recommend(repository: Path, report_dir: Path) -> None:
         raise PublicationError(f"ADK did not deliver a verified inspection report. {detail}", status)
 
 
-def _pull_request(client: GitHub, repo: Path, destination: Destination, base: str) -> None:
+def _pull_request(
+    client: GitHub, repo: Path, destination: Destination, base: str, test_evidence: TestEvidence | None = None,
+) -> None:
     """Show the exact PR plan and require a separate interactive approval."""
-    plan = make_pr_plan(client, repository_state(str(repo)), destination, base)
+    plan = make_pr_plan(client, repository_state(str(repo)), destination, base, test_evidence=test_evidence)
     if isinstance(plan, PullRequest):
         result = plan
         print("Existing open pull request found.")
@@ -660,11 +662,14 @@ def main() -> int:
     parser.add_argument("--pr", action="store_true", help="Plan a PR after verified feature publication")
     parser.add_argument("--base", default="main", help="Protected base and PR target (default: main)")
     parser.add_argument("--bootstrap-main", action="store_true", help="Allow explicitly approved initial main publication")
+    parser.add_argument("--test-evidence", type=Path, help="Commit-bound operator evidence for PR-only or push-only with PR")
     parser.add_argument("--report-dir", type=Path)
     args = parser.parse_args()
     if (args.pr and (args.offline or args.pr_only)
             or args.bootstrap_main and (args.pr or args.pr_only or args.offline)):
         parser.error("Incompatible publication options.")
+    if args.test_evidence and not (args.pr_only or args.push_only and args.pr):
+        parser.error("--test-evidence requires --pr-only or --push-only --pr with an existing commit.")
     stage = "local preflight"
     inference = "not attempted"
     attempts: list[str] = []
@@ -673,6 +678,7 @@ def main() -> int:
         if not args.offline and not sys.stdin.isatty():
             raise PublicationError("Publication approval requires an interactive terminal.")
         state = repository_state(args.repository)
+        test_evidence = read_test_evidence(args.test_evidence, state.head) if args.test_evidence else None
         paths, blocked = _inventory(state)
         if args.offline:
             configured = remote_config(state.repository, state.initialised)
@@ -706,7 +712,7 @@ def main() -> int:
         if args.pr_only:
             stage = "PR recovery"
             try:
-                _pull_request(client, state.repository, destination, args.base)
+                _pull_request(client, state.repository, destination, args.base, test_evidence)
             except (PublicationError, InspectionError, OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 _recovery(state.repository, "--pr-only", f"--base={args.base}")
                 raise
@@ -777,7 +783,7 @@ def main() -> int:
             try:
                 if client.tip(published, args.base) != destination.base_tip:
                     raise PublicationError("The approved base moved after publication. Replan the PR separately.")
-                _pull_request(client, state.repository, published, args.base)
+                _pull_request(client, state.repository, published, args.base, test_evidence)
             except (PublicationError, InspectionError, OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 print(f"Branch publication verified at {commit}. PR step did not complete.", flush=True)
                 _recovery(state.repository, "--pr-only", f"--base={args.base}")

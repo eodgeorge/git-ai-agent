@@ -17,8 +17,8 @@ from urllib.parse import urlunsplit
 
 from src import git_tools
 from src.acceptance_session import COMPLETION_KEY, METADATA_KEY
-from src.publication import _recommend, execute, main, make_plan
-from src.publication_pr import execute_pr, make_pr_plan
+from src.publication import _recommend, _verify_stage, execute, main, make_plan
+from src.publication_pr import execute_pr, make_pr_plan, read_test_evidence
 from src.publication_remote import Destination, GitHub, destination_for, github_slug
 from src.publication_repo import (
     PublicationError, inspection_for_publication, next_number, publication_risk, repository_state,
@@ -320,6 +320,114 @@ class PublicationTests(unittest.TestCase):
             make_plan(state, self.destination(state), (), None, push_only=True)
         self.assertNotIn("literal-value", str(outgoing.exception))
 
+    def test_workflow_oidc_permissions_need_the_exact_workflow_context(self) -> None:
+        path = ".github/workflows/fixture.yml"
+        field = "id-token"
+        workflow = "on: push\njobs:\n  deploy:\n    uses: ./.github/workflows/reusable.yml\n"
+        accepted = (
+            f"{workflow}    permissions:\n      {field}: write # Request OIDC\n",
+            f"permissions: {{contents: read, '{field}': 'none'}}\n{workflow}",
+        )
+        for source in accepted:
+            raw = source.encode()
+            self.assertIsNone(publication_risk(path, raw))
+            self.assertIsNone(filtered_text(raw)[0])
+            for other_path in ("workflow.yml", ".github/workflows/nested/fixture.yml"):
+                self.assertEqual(publication_risk(other_path, raw)[0], "blocked")
+
+        rejected = (
+            f"{workflow}    permissions:\n      {field}: read\n",
+            f"{workflow}    env:\n      {field}: write\n",
+            f"env:\n  permissions:\n    {field}: write\n{workflow}",
+            f"permissions:\n  {field}: write\n",
+            f"{workflow}    permissions:\n      {field}: write\n      {field}: none\n",
+            f"{workflow}    permissions: &shared\n      {field}: write\n"
+            "  reuse:\n    uses: ./.github/workflows/reusable.yml\n    permissions: *shared\n",
+            f"{workflow}    permissions:\n      {field}: write\ninvalid: [\n",
+            f"on: push\njobs:\n  deploy:\n    permissions:\n      {field}: write\n",
+            f"on: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - run: |\n          {field}: write\n",
+        )
+        for source in rejected:
+            with self.subTest(source=source):
+                self.assertEqual(publication_risk(path, source.encode())[0], "blocked")
+
+    def test_workflow_credentials_remain_blocked_alongside_oidc_permissions(self) -> None:
+        field = "id-token"
+        assignment = "api-token"
+        workflow = "on: push\njobs:\n  deploy:\n    uses: ./.github/workflows/reusable.yml\n"
+        for credential, reason in (
+            (f"env:\n  {assignment}: literal-credential\n", "Non-placeholder credential assignment"),
+            ("env:\n  KEY: " + "ghp_" + "x" * 32 + "\n", "Credential signature"),
+        ):
+            for permissions in ("", f"permissions:\n  {field}: write\n"):
+                source = workflow + permissions + credential
+                with self.subTest(reason=reason, oidc=bool(permissions)):
+                    line = (workflow + permissions).count("\n") + 2
+                    self.assertEqual(publication_risk(".github/workflows/fixture.yaml", source.encode()),
+                                     ("blocked", f"{reason} at line {line}"))
+                    self.assertIsNone(filtered_text(source.encode())[0])
+
+    def test_workflow_id_token_output_is_reviewable_only_from_a_pinned_auth_step(self) -> None:
+        field = "id-token"
+        variable = "HEALTH_TOKEN"
+        reference = "${{ steps.auth.outputs.id_token }}"
+        pin = "a" * 40
+        workflow = (
+            f"on: push\npermissions:\n  {field}: write\n"
+            "jobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - uses: google-github-actions/auth@{pin}\n        id: auth\n"
+            "        with:\n          token_format: id_token\n"
+            f"      - run: health\n        env:\n          {variable}: {reference}\n"
+        )
+        path = ".github/workflows/fixture.yml"
+        self.assertEqual(publication_risk(path, workflow.encode())[0], "review")
+        self.assertIsNone(filtered_text(workflow.encode())[0])
+        for source in (
+            workflow.replace(pin, "v2"),
+            workflow.replace("token_format: id_token", "token_format: access_token"),
+            workflow.replace("steps.auth", "steps.other"),
+            workflow.replace(reference, "literal-credential"),
+            workflow + f"          OTHER_TOKEN: literal-credential\n",
+        ):
+            self.assertEqual(publication_risk(path, source.encode())[0], "blocked")
+
+    def test_workflow_oidc_screening_agrees_in_inventory_selection_index_and_history(self) -> None:
+        git(self.repo, "init", "--initial-branch=ai-proj/screening")
+        relative = ".github/workflows/fixture.yml"
+        path = self.repo / relative
+        path.parent.mkdir(parents=True)
+        field = "id-token"
+        valid = (f"on: push\npermissions:\n  {field}: write\n"
+                 "jobs:\n  deploy:\n    uses: ./.github/workflows/reusable.yml\n")
+        argv = ["publication", str(self.repo), "--offline"]
+        for blocked in (False, True):
+            path.write_text(valid + (f"env:\n  {field}: literal-credential\n" if blocked else ""))
+            state = self.state()
+            with patch("sys.argv", argv), redirect_stdout(StringIO()) as output:
+                self.assertEqual(main(), 0)
+            self.assertIn(f"Changed paths: 1; blocked: {int(blocked)}; restricted: 0.", output.getvalue())
+            if blocked:
+                with self.assertRaisesRegex(PublicationError, "Selected path .* is blocked"):
+                    make_plan(state, self.destination(state), (relative,), "Review workflow")
+                git(self.repo, "add", relative)
+                with self.assertRaisesRegex(PublicationError, "Staged content differs"):
+                    _verify_stage(self.repo, plan)
+            else:
+                plan = make_plan(state, self.destination(state), (relative,), "Review workflow")
+                self.assertFalse(plan.reviews)
+                git(self.repo, "add", relative)
+                _verify_stage(self.repo, plan)
+            git(self.repo, "commit", "-m", "Review workflow fixture")
+            state = self.state()
+            if blocked:
+                with self.assertRaisesRegex(PublicationError, "Outgoing history contains blocked content"):
+                    make_plan(state, self.destination(state), (), None, push_only=True)
+            else:
+                history = make_plan(state, self.destination(state), (), None, push_only=True)
+                self.assertEqual(history.outgoing, (state.head,))
+                self.assertFalse(history.reviews)
+
     def test_failed_push_recovery_keeps_commit_and_no_change_is_a_noop(self) -> None:
         (self.repo / "readme.txt").write_text("New content")
         state = self.state()
@@ -516,7 +624,10 @@ class PublicationTests(unittest.TestCase):
         plan = make_pr_plan(self.client, self.state(), destination, "main")
         self.assertEqual(plan.title, "Explain feature changes")
         self.assertIn(self.state().head, plan.body)
-        self.assertNotIn("passed", plan.body)
+        self.assertIn("Git whitespace check passed", plan.body)
+        self.assertIn("Application tests were not run", plan.body)
+        self.assertIn("No external test evidence was supplied", plan.body)
+        self.assertIn("Update `readme.txt`", plan.body)
         for approval, interactive in (("no", True), (plan.challenge, False)):
             with self.assertRaisesRegex(PublicationError, "PR approval"):
                 execute_pr(self.client, plan, approval, interactive=interactive)
@@ -530,6 +641,65 @@ class PublicationTests(unittest.TestCase):
         self.client.prs[0]["head"]["repo"]["full_name"] = "other/project"
         with self.assertRaisesRegex(PublicationError, "repository"):
             make_pr_plan(self.client, self.state(), destination, "main")
+
+    def test_pr_recovery_reports_failed_whitespace_check_from_committed_bytes(self) -> None:
+        self.published_feature(publish=False)
+        (self.repo / "readme.txt").write_text("Trailing spaces  \n")
+        self.publish(description="Explain the changed fixture")
+        plan = make_pr_plan(self.client, self.state(), self.destination(), "main")
+        self.assertIn("Explain the changed fixture", plan.body)
+        self.assertIn("Git whitespace check did not pass", plan.body)
+        self.assertIn("Application tests were not run", plan.body)
+        self.assertEqual(self.client.post_calls, 0)
+        with self.assertRaisesRegex(PublicationError, "approval"):
+            execute_pr(self.client, plan, "wrong", interactive=True)
+        self.assertEqual(self.client.post_calls, 0)
+
+    def test_pr_test_evidence_is_commit_bound_and_requires_new_approval(self) -> None:
+        self.published_feature()
+        state = self.state()
+        file = self.base / "test-evidence.json"
+        cases = [{"test": "unittest suite", "status": "passed"},
+                 {"test": "integration suite", "status": "not_run"}]
+        file.write_text(json.dumps({"commit": "a" * 40, "results": cases}))
+        with self.assertRaisesRegex(PublicationError, "stale"):
+            read_test_evidence(file, state.head)
+        file.write_text(json.dumps({"commit": state.head, "results": cases}))
+        evidence = read_test_evidence(file, state.head)
+        plain = make_pr_plan(self.client, state, self.destination(), "main")
+        plan = make_pr_plan(self.client, state, self.destination(), "main", test_evidence=evidence)
+        self.assertIn("Git whitespace check passed", plan.body)
+        self.assertIn("independently unverified", plan.body)
+        self.assertIn("unittest suite: passed", plan.body)
+        self.assertIn("integration suite: not run", plan.body)
+        with self.assertRaisesRegex(PublicationError, "approval"):
+            execute_pr(self.client, plan, plain.challenge, interactive=True)
+        self.assertEqual(self.client.post_calls, 0)
+        with patch.object(self.client, "api", wraps=self.client.api) as api:
+            result = execute_pr(self.client, plan, plan.challenge, interactive=True)
+        submission = next(call for call in api.call_args_list if call.args[0] == "POST")
+        self.assertIn(f"body={plan.body}", submission.args)
+        self.assertEqual(make_pr_plan(self.client, state, self.destination(), "main", test_evidence=evidence), result)
+        self.assertEqual(self.client.post_calls, 1)
+
+    def test_pr_test_evidence_rejects_log_payloads_and_stale_cli_recovery(self) -> None:
+        self.published_feature()
+        state = self.state()
+        file = self.base / "test-evidence.json"
+        file.write_text(json.dumps({"commit": state.head, "results": [
+            {"test": "unittest", "status": "passed", "log": "Private content"}
+        ]}))
+        with self.assertRaisesRegex(PublicationError, "only test and status"):
+            read_test_evidence(file, state.head)
+        file.write_text(json.dumps({"commit": "a" * 40, "results": [
+            {"test": "unittest", "status": "passed"}
+        ]}))
+        argv = ["publication", str(self.repo), "--pr-only", f"--test-evidence={file}"]
+        with (patch("sys.argv", argv), patch("sys.stdin.isatty", return_value=True),
+              patch("src.publication.GitHub") as client, redirect_stderr(StringIO()) as stderr):
+            self.assertEqual(main(), 1)
+        client.assert_not_called()
+        self.assertIn("stale", stderr.getvalue())
 
     def test_pr_checks_comparison_and_revalidates_remote_and_local_state(self) -> None:
         destination = self.published_feature()

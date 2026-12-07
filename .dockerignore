@@ -1,0 +1,19 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!git_agent/
+!git_agent/__init__.py
+!git_agent/agent.py
+!src/
+!src/acceptance_session.py
+!src/fingerprint.py
+!src/git_tools.py
+!src/publication_repo.py
+!src/security.py
+!src/cloud_review.py
+!src/github_review.py
+
+# Exclude generated federation credentials explicitly
+gha-creds-*.json
+**/gha-creds-*.json

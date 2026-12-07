@@ -93,12 +93,7 @@ Offline planning against the authorised Kubernetes repository completed in 2.743
 
 Run these commands from the Git AI Agent project root during operator acceptance. Confirm the existing checkout is on the expected branch before proceeding. Use the configured `origin` and enter the repository's actual visibility at the prompt. Start the loopback ADK server shown above for the publication run with pending changes.
 
-```bash
-REPOSITORY=/mnt/c/Users/HP/Desktop/motivalogic/github/ai-agent-workspc/k8s-ai-agent
-bash scripts/publish.sh "$REPOSITORY" --offline
-test "$(git -C "$REPOSITORY" symbolic-ref --quiet HEAD)" = refs/heads/ai-proj/live-kubernetes-integration &&
-  bash scripts/publish.sh "$REPOSITORY" --pr --base=main
-```
+Follow the [reusable publication commands](publication_plan.md#run-and-review) with your authorised repository path, expected feature branch, and intended base branch.
 
 Review the file selection and outgoing commits locally, including the dynamically numbered commit message. Approve the publication challenge, then inspect the exact PR payload and separately approve it. Check the verified upstream and open PR metadata in `/tmp/git-ai-publication.*/execution.log`. ADK review output, when used, is in `review.log` in the same private directory. Review and merge manually in GitHub. If a step fails, use the applicable recovery command in the [publication plan](publication_plan.md).
 

@@ -11,13 +11,15 @@ uv run --no-sync --env-file .env adk api_server --host 127.0.0.1 --port 8080 \
   --max_llm_calls 2 --session_service_uri memory:// .
 ```
 
-From a second terminal in the Git AI Agent project root, use the exact canonical path in the local allowlist. The acceptance target in this workspace is shown below.
+From a second terminal in the Git AI Agent project root, use the exact canonical path in the local allowlist. Set the expected feature branch and intended base before proceeding.
 
 ```bash
-REPOSITORY=/mnt/c/Users/HP/Desktop/motivalogic/github/ai-agent-workspc/git-ai-agent
+REPOSITORY=/absolute/path/to/authorised/repository
+FEATURE_BRANCH=ai-proj/your-feature
+BASE_BRANCH=main
 UV_NO_CACHE=1 bash scripts/publish.sh "$REPOSITORY" --offline
-test "$(git -C "$REPOSITORY" symbolic-ref --quiet HEAD)" = refs/heads/ai-proj/branch-pr-management &&
-  UV_NO_CACHE=1 bash scripts/publish.sh "$REPOSITORY" --pr --base=main
+test "$(git -C "$REPOSITORY" symbolic-ref --quiet HEAD)" = "refs/heads/$FEATURE_BRANCH" &&
+  UV_NO_CACHE=1 bash scripts/publish.sh "$REPOSITORY" --pr --base="$BASE_BRANCH"
 ```
 
 For Git AI Agent self-publication select the configured `origin` and enter `public` at the visibility prompt. Offline planning reports local branch, HEAD, upstream configuration, inventory, findings, remote names and next commit number. It makes no service calls or writes. It cannot verify remote ancestry, protection, service readiness or the final file selection.
@@ -69,9 +71,32 @@ Original ADK output and execution output are captured in a private directory und
 
 ## Pull request approval
 
-Use `--pr` to plan a pull request after a verified feature push. The base defaults to `main`. The CLI confirms the GitHub identity, remote head at the local commit, remote base and a nonempty GitHub comparison. The title uses a screened, convention-matching commit subject when available. The description records the verified comparison and published commit. It asserts no test results.
+Use `--pr` to plan a pull request after a verified feature push. The base defaults to `main`. The CLI confirms the GitHub identity, remote head at the local commit, remote base and a nonempty GitHub comparison. The title uses a screened, convention-matching commit subject when available. The description states the commit purpose, lists screened paths from the committed comparison, and records the result of a read-only Git whitespace check. It reports that the workflow did not run application tests. Optional operator-supplied outcomes are labelled independently unverified. Recovery generates the description again from the verified commits before approval.
 
 Review the exact repository, head and base names and commits, title and description. Type the separate `CREATE PR <digest>` challenge in the terminal. The CLI rechecks local state and remote refs, checks for an existing same-repository PR, then submits once through the authenticated GitHub CLI. It returns the verified number, URL, head, base, open status and head commit. GitHub repository rules and branch protection apply. Review and merge manually through GitHub.
+
+### Commit-bound application test evidence
+
+Run application tests separately on the exact commit being reviewed. Keep the result file outside the worktree or in an ignored local location. Supply only the full commit ID and short labels and statuses. The CLI rejects stale commit IDs, unsupported fields, and unsafe labels. Logs and command output do not go into the PR.
+
+```json
+{
+  "commit": "FULL_REVIEWED_COMMIT_SHA",
+  "results": [
+    {"test": "unittest suite", "status": "passed"},
+    {"test": "integration suite", "status": "not_run"}
+  ]
+}
+```
+
+Use `passed`, `failed` or `not_run` for each status. These outcomes are operator assertions. The Git whitespace check is executed and reported separately. The result labels and statuses form part of the fingerprinted PR body.
+
+```bash
+bash scripts/publish.sh "$REPOSITORY" --pr-only --base=main --test-evidence="$EVIDENCE"
+bash scripts/publish.sh "$REPOSITORY" --push-only --pr --base=main --test-evidence="$EVIDENCE"
+```
+
+Use the first command for an already published commit and the second for an existing local commit that still needs publication. If the publication will create a new commit, publish without PR creation, validate that resulting commit separately, then use PR-only with the evidence file. Recovery returns an existing matching PR without editing it.
 
 ## Recovery and limits
 

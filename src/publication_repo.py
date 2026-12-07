@@ -12,6 +12,10 @@ import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+import yaml
+from yaml.events import AliasEvent
+from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+
 from .fingerprint import fingerprint, _file_state
 from .git_tools import (
     GIT, _GIT_ENV, MAX_EVIDENCE, MAX_FILES, InspectionError, _authorise, _discover_worktree,
@@ -47,6 +51,9 @@ _PLACEHOLDER = re.compile(
     r"""replace[ _-]?me|example|placeholder|changeme)(?:>)?)"""
 )
 _LOCAL_ONLY = {"repositories.local.json", "application_default_credentials.json"}
+_WORKFLOW_OIDC_KEY = re.compile(r"""['"]?id-token['"]?""")
+_WORKFLOW_ID_OUTPUT = re.compile(r"\$\{\{[ \t]*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.id_token[ \t]*\}\}")
+_GOOGLE_AUTH_ACTION_PIN = re.compile(r"google-github-actions/auth@[0-9a-f]{40}")
 _GIT_BASE = (
     GIT, "--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null",
     "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.commitGraph=false",
@@ -246,6 +253,110 @@ def _line_at(text: str, position: int) -> int:
     return text.count("\n", 0, position) + 1
 
 
+class _WorkflowLoader(yaml.BaseLoader):
+    """Compose YAML nodes without constructing objects or resolving alias references."""
+
+    def compose_node(self, parent: Node | None, index: Node | int | None) -> Node:
+        if self.check_event(AliasEvent):
+            raise yaml.YAMLError("Alias references are unsupported for OIDC screening.")
+        return super().compose_node(parent, index)
+
+
+def _workflow_mapping(node: Node | None) -> dict[str, tuple[ScalarNode, Node]]:
+    """Return unambiguous string-keyed entries for a workflow mapping."""
+    if not isinstance(node, MappingNode) or node.tag != "tag:yaml.org,2002:map":
+        return {}
+    entries = {}
+    for key, value in node.value:
+        if (not isinstance(key, ScalarNode) or key.tag != "tag:yaml.org,2002:str"
+                or key.value == "<<" or key.value in entries):
+            return {}
+        entries[key.value] = (key, value)
+    return entries
+
+
+def _workflow_scalar(fields: dict[str, tuple[ScalarNode, Node]], name: str) -> str:
+    """Read a literal string field without YAML type conversion."""
+    _, value = fields.get(name, (None, None))
+    if isinstance(value, ScalarNode) and value.tag == "tag:yaml.org,2002:str":
+        return value.value
+    return ""
+
+
+def _workflow_id_outputs(steps: Node) -> set[int]:
+    """Recognize step environments receiving an ID token from an earlier pinned auth step."""
+    if not isinstance(steps, SequenceNode):
+        return set()
+    seen = set()
+    producers = set()
+    offsets = set()
+    for step in steps.value:
+        fields = _workflow_mapping(step)
+        if not fields:
+            return set()
+        environment = _workflow_mapping(fields.get("env", (None, None))[1])
+        for key, value in environment.values() if ("run" in fields) != ("uses" in fields) else ():
+            if not isinstance(value, ScalarNode) or value.tag != "tag:yaml.org,2002:str" or value.style is not None:
+                continue
+            match = _WORKFLOW_ID_OUTPUT.fullmatch(value.value)
+            if match and match[1] in producers and value.start_mark.line == value.end_mark.line:
+                offsets.add(key.start_mark.index)
+        step_id = _workflow_scalar(fields, "id")
+        if not step_id:
+            continue
+        if step_id in seen:
+            return set()
+        seen.add(step_id)
+        options = _workflow_mapping(fields.get("with", (None, None))[1])
+        if ("run" not in fields and _GOOGLE_AUTH_ACTION_PIN.fullmatch(_workflow_scalar(fields, "uses"))
+                and _workflow_scalar(options, "token_format") == "id_token"):
+            producers.add(step_id)
+    return offsets
+
+
+def _publication_workflow_text(path: str, text: str) -> tuple[str, set[int]]:
+    """Mask verified permission keys and locate runtime credential references for local review."""
+    if not re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path) or "id-token" not in text:
+        return text, set()
+    try:
+        root = _workflow_mapping(yaml.compose(text, Loader=_WorkflowLoader))
+    except (yaml.YAMLError, RecursionError):
+        return text, set()
+    if "on" not in root or "jobs" not in root:
+        return text, set()
+    jobs = []
+    for key, job in _workflow_mapping(root["jobs"][1]).items():
+        fields = _workflow_mapping(job[1])
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key) and (
+            isinstance(fields.get("uses", (None, None))[1], ScalarNode)
+            or ("runs-on" in fields and isinstance(fields.get("steps", (None, None))[1], SequenceNode))
+        ):
+            jobs.append(fields)
+    if not jobs:
+        return text, set()
+    offsets = set()
+    for fields in (root, *jobs):
+        if "permissions" not in fields:
+            continue
+        permissions = _workflow_mapping(fields["permissions"][1])
+        if "id-token" not in permissions:
+            continue
+        key, value = permissions["id-token"]
+        if (isinstance(value, ScalarNode) and value.tag == "tag:yaml.org,2002:str"
+                and value.value in {"write", "none"}
+                and _WORKFLOW_OIDC_KEY.fullmatch(text[key.start_mark.index:key.end_mark.index])
+                and text[value.start_mark.index:value.end_mark.index]
+                in {value.value, f"'{value.value}'", f'"{value.value}"'}):
+            offsets.add(key.start_mark.index)
+    permissions_text = _WORKFLOW_OIDC_KEY.sub(
+        lambda match: match[0].replace("token", "scope") if match.start() in offsets else match[0], text)
+    runtime_offsets = set()
+    for fields in jobs:
+        if "steps" in fields:
+            runtime_offsets.update(_workflow_id_outputs(fields["steps"][1]))
+    return permissions_text, runtime_offsets
+
+
 def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
     """Distinguish hard exclusions from material eligible for informed review."""
     _parts(path)
@@ -276,13 +387,16 @@ def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
     if python_finding:
         line, reason = python_finding
         return "blocked", f"{reason} at line {line}"
-    assignments = list(_ASSIGNMENT.finditer(text))
+    screening_text, workflow_outputs = _publication_workflow_text(path, text)
+    assignments = list(_ASSIGNMENT.finditer(screening_text))
     line_starts = [0, *(end.end() for end in re.finditer("\n", text))] if positions and assignments else []
     runtime_line = None
     for match in assignments:
         if _PLACEHOLDER.fullmatch(match["value"].strip().strip("\"' ,;")):
             continue
         offset = match.start("key")
+        if offset in workflow_outputs:
+            continue
         if not line_starts:
             return "blocked", f"Non-placeholder credential assignment at line {_line_at(text, offset)}"
         line = bisect_right(line_starts, offset)
@@ -292,7 +406,7 @@ def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
     if not path.isprintable():
         return "blocked", "Unsafe filename"
     # Template placeholders have already received the stricter assignment check.
-    _, reason = filtered_text(raw)
+    _, reason = filtered_text(raw if screening_text is text else screening_text.encode("utf-8"))
     if reason or has_secret(path):
         if is_example and assignments and reason and reason.startswith("Possible secret") and not has_secret(path):
             remaining = _ASSIGNMENT.sub("", text)

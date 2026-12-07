@@ -1,0 +1,107 @@
+name: Deploy Git AI Agent
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: git-ai-agent-production
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+  PROJECT: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION }}
+  STATE_BUCKET: ${{ vars.GCP_STATE_BUCKET }}
+  PLAN_BUCKET: ${{ vars.GCP_PLAN_BUCKET }}
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  plan:
+    needs: validate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: production-plan
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      checksum: ${{ steps.plan.outputs.checksum }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: '1.17.2'
+          terraform_wrapper: false
+      - name: Build and smoke-test the image to be published
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          docker build --platform linux/amd64 -t git-ai-agent:deploy .
+          bash deployment/smoke.sh git-ai-agent:deploy
+      - uses: google-github-actions/auth@ba79af03959ebeac9769e648f473a284504d9193
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PLANNER_SA }}
+      - name: Publish verified image and store private immutable Terraform plan
+        id: plan
+        env:
+          TF_VAR_repositories: ${{ vars.GIT_AI_REPOSITORIES }}
+          TF_VAR_invokers: ${{ vars.GIT_AI_INVOKERS }}
+        run: bash deployment/pipeline.sh plan
+
+  apply:
+    needs: plan
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: '1.17.2'
+          terraform_wrapper: false
+      - uses: google-github-actions/auth@ba79af03959ebeac9769e648f473a284504d9193
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - name: Apply only the reviewed plan
+        id: apply
+        env:
+          PLAN_CHECKSUM: ${{ needs.plan.outputs.checksum }}
+          PLANNED_IMAGE: ${{ needs.plan.outputs.image }}
+        run: bash deployment/pipeline.sh apply
+      - uses: google-github-actions/auth@ba79af03959ebeac9769e648f473a284504d9193
+        id: health-token
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+          create_credentials_file: false
+          export_environment_variables: false
+          token_format: id_token
+          id_token_audience: ${{ steps.apply.outputs.url }}
+      - name: Verify authenticated health and anonymous denial
+        env:
+          SERVICE_URL: ${{ steps.apply.outputs.url }}
+          HEALTH_TOKEN: ${{ steps.health-token.outputs.id_token }}
+        run: bash deployment/pipeline.sh health
