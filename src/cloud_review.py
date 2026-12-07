@@ -46,7 +46,7 @@ def configured_target(alias: str) -> tuple[str, str] | None:
     return repository, validate_branch(base)
 
 
-@app.get("/healthz", include_in_schema=False)
+@app.get("/health", include_in_schema=False)
 def healthy() -> dict[str, str]:
     """Liveness probe with no repository access or inference."""
     return {"status": "ok"}

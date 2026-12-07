@@ -44,7 +44,7 @@ resource "google_cloud_run_v2_service" "review" {
       }
       startup_probe {
         http_get {
-          path = "/healthz"
+          path = "/health"
           port = 8080
         }
         period_seconds    = 5
@@ -52,7 +52,7 @@ resource "google_cloud_run_v2_service" "review" {
       }
       liveness_probe {
         http_get {
-          path = "/healthz"
+          path = "/health"
           port = 8080
         }
         period_seconds = 15

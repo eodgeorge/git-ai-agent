@@ -94,11 +94,13 @@ repositories = {
 terraform -chdir=deployment/terraform plan -var-file=operator.tfvars -out=rollout.tfplan
 terraform -chdir=deployment/terraform apply rollout.tfplan
 URL="$(terraform -chdir=deployment/terraform output -raw url)"
-curl -sS -o /dev/null -w '%{http_code}\n' "$URL/healthz"
-curl --fail-with-body -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/healthz"
+curl -sS -o /dev/null -w '%{http_code}\n' "$URL/health"
+curl --fail-with-body -H "Authorization: Bearer $(gcloud auth print-identity-token)" "$URL/health"
 ```
 
-Expect 401 or 403 without credentials and 200 with a permitted identity. Health checks do not run inference. The service starts at zero instances and caps scaling and request concurrency at one.
+Expect HTTP 401 or 403 without credentials and HTTP 200 with exactly `{"status":"ok"}` with a permitted identity. HTTP 404 fails either check. The health handler does not run inference or access repositories. The service starts at zero instances and caps scaling and request concurrency at one.
+
+The previous `/healthz` route could pass direct container tests and platform probes while returning a Google Frontend 404 through both public service URLs. An authenticated request to `/` reached FastAPI, and an anonymous request was denied. Cloud Run reserves some paths ending in `z`. The evidence points to that restriction and calls for a route change without IAM or network changes. Confirm it by deploying and verifying the corrected revision. [Cloud Run reserved URL paths](https://docs.cloud.google.com/run/docs/known-issues#reserved-url-paths)
 
 ### 3. Bootstrap deployment identities and access
 
@@ -189,6 +191,8 @@ gh workflow run deploy.yml --ref main --repo "$GITHUB_REPOSITORY_SLUG"
 gh run list --workflow deploy.yml --repo "$GITHUB_REPOSITORY_SLUG"
 ```
 
+For the health correction, publish the reviewed branch through the existing Git AI Agent approval workflow, let feature-branch CI pass, and review and merge the PR into `main`. Complete identity bootstrap and GitHub setup before dispatching. Review a saved plan that updates the existing `google_cloud_run_v2_service.review[0]` in place with the corrected image digest and both probes set to `/health`. Apply them together in one revision.
+
 The workflow repeats credential-free CI on the dispatched commit. The planning job builds and smoke-tests the exact image it pushes and plans against that registry digest. Its summary contains the commit, digest, private GCS URI and SHA-256 only. It can plan without a state write or lock. The apply acquires the native GCS lock and Terraform rejects a stale saved plan. The CI/CD workflow serialises production runs. Coordinate operator applies separately.
 
 Review the private plan with keyless operator credentials and the same Terraform version used by the workflow. Copy the URI and hash from the planning job summary. Keep the plan and its rendered output on a private workstation. Review the exact commit, image digest and complete proposed changes before approving the `production` job in GitHub.
@@ -201,7 +205,7 @@ printf '%s  %s\n' "$PLAN_SHA256" "$PRIVATE_REVIEW/deploy.tfplan" | sha256sum --c
 terraform -chdir=deployment/terraform show "$PRIVATE_REVIEW/deploy.tfplan"
 ```
 
-The gated job downloads that run attempt's create-only object, verifies the checksum and applies the saved plan. Both cloud jobs verify gcloud and ADC token exchange without printing tokens. The apply job requests an audience-bound ID token, checks authenticated health and requires anonymous denial. A failed health check can occur after a successful apply. Inspect the revision and state before retrying. If a plan becomes stale, expires, or a job fails during apply, inspect state and dispatch a new full run with a fresh plan and approval. No raw plans, state or authentication files are uploaded to GitHub. GCS retains plans for at least seven days and schedules deletion after eight days. Keep live Gemini verification under separate operator approval.
+The gated job downloads that run attempt's create-only object, verifies the checksum and applies the saved plan. Both cloud jobs verify gcloud and ADC token exchange without printing tokens. The apply job requests an audience-bound ID token, requires an authenticated HTTP 200 with the exact health JSON and an anonymous HTTP 401 or 403. Confirm the new revision is ready, the intended traffic is allocated to it, and the applied change matches the reviewed plan. A failed health check can occur after a successful apply. Inspect the revision and state before retrying. If a plan becomes stale, expires, or a job fails during apply, inspect state and dispatch a new full run with a fresh plan and approval. No raw plans, state or authentication files are uploaded to GitHub. GCS retains plans for at least seven days and schedules deletion after eight days. Keep live Gemini verification under separate operator approval.
 
 After separate approval, you can verify a live review, which may incur Gemini charges. Set `FEATURE` to an existing public feature branch.
 
@@ -215,7 +219,7 @@ The response identifies the exact base, merge-base and head SHAs.
 
 ## Rollback and teardown
 
-Pause or cancel queued GitHub production runs before an operator rollback. For rollback, put the previous approved digest in `operator.tfvars`, keep its image available, and use the rollout commands above. Compare the planned changes to the intended image rollback before applying.
+Pause or cancel queued GitHub production runs before an operator rollback. For rollback, keep the previous approved digest available, set it in `operator.tfvars`, and restore both probe paths from the same known-good configuration. Review and apply the combined in-place Terraform plan. Confirm revision readiness and traffic allocation. Rolling back to the prior revision may restore application availability and will retain its known external `/healthz` limitation.
 
 For intentional teardown, disable the deployment workflow and revoke GitHub federation before changing the application. After retention and archival requirements are met, review and apply a destruction plan for the identity root while its referenced service, registry and state bucket still exist.
 
