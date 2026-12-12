@@ -1,0 +1,47 @@
+name: Advisory PR review
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: advisory-pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      vars.GIT_AI_PR_REVIEW_ENABLED == 'true' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.head.repo.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      # The base event SHA selects trusted code. Never execute the PR checkout.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: google-github-actions/auth@ba79af03959ebeac9769e648f473a284504d9193
+        id: reviewer-auth
+        with:
+          workload_identity_provider: ${{ vars.GCP_REVIEW_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_REVIEWER_SA }}
+          create_credentials_file: false
+          export_environment_variables: false
+          token_format: id_token
+          id_token_audience: ${{ vars.GIT_AI_REVIEW_URL }}
+      - name: Review the verified PR comparison
+        env:
+          GITHUB_API_CREDENTIAL: ${{ github.token }}
+          REVIEW_TOKEN: ${{ steps.reviewer-auth.outputs.id_token }}
+          REVIEW_URL: ${{ vars.GIT_AI_REVIEW_URL }}
+          REVIEW_ALIAS: ${{ vars.GIT_AI_REVIEW_ALIAS }}
+        run: python3 scripts/pr_review.py
