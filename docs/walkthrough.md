@@ -71,7 +71,7 @@ Stop any existing foreground server with **Ctrl+C** so the next run loads the up
 uv run --no-sync --env-file .env adk api_server --host 127.0.0.1 --port 8080 --max_llm_calls 2 --session_service_uri memory:// .
 ```
 
-Stop the foreground server with **Ctrl+C**. Run this once in a second terminal for live acceptance.
+Keep the foreground server running and run this once in a second terminal for live acceptance. After acceptance completes, stop the server with **Ctrl+C**.
 
 ```bash
 bash scripts/acceptance.sh /mnt/c/Users/HP/Desktop/motivalogic/github/ai-agent-workspc/k8s-ai-agent
@@ -110,3 +110,15 @@ Local feature validation started from a clean `ai-proj/branch-pr-management` che
 **Verification.** The authenticated request returned HTTP 200 in 36.68 seconds. Base and merge-base both matched `a5a80326d792d78ca345f87877db2c799e48120e`. The returned head matched `4d38c2b978a86f6feabe454e741b7dddb88ac913`. Cloud Logging correlated the request with the `repository_review` outcome `completed` on the same instance and revision, `ai-proj-git-ai-agent-00003-5lx`.
 
 Private evidence is retained at `~/ai-agent-audit/hosted-review-20261211-initial/` outside the repository.
+
+## Hosted review retest — 2026-12-12
+
+**Outcome.** Infrastructure passed. Review accuracy was **partially successful**. This retest completed the planned evaluation cycle.
+
+**Deployment.** The automated rollout deployed Cloud Run revision `ai-proj-git-ai-agent-00004-h9v`. The revision was ready, received 100% of traffic, and matched immutable image digest `sha256:79f0956637afab1b170c5b025b77c2c7c962c0e25f5e9d23b7b8d0375698e057`. The deployment workflow verified authenticated `/health` and rejection of anonymous access.
+
+**Verification.** The single authenticated review returned HTTP 200 in 32.74 seconds client-side and 32.55 seconds in Cloud Run logs. The returned base `c7247d839c7046f455fef1f99609b7af3e570de0`, merge-base `a5a80326d792d78ca345f87877db2c799e48120e`, and head `4d38c2b978a86f6feabe454e741b7dddb88ac913` matched the expected comparison. The unchanged fixture was the sole changed path. Cloud Logging correlated the request with `repository_review: completed` on the same revision and instance.
+
+**Review accuracy.** The initial run missed the memory-unit defect and focused on the omitted memory request. The retest identified `tests/fixtures/workload-resources.yaml` and `spec.containers[0].resources.limits.memory`, explained that `400m` represents 0.4 bytes, and recommended `400Mi`. It overstated the certainty of an immediate OOM kill or admission rejection. No cluster behavior was observed.
+
+Private evidence remains outside the repository at `~/ai-agent-audit/hosted-review-20261211-initial/` and `~/ai-agent-audit/hosted-review-20261212-retest/`.
