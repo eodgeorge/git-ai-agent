@@ -60,8 +60,28 @@ class PullRequestReviewTests(TestCase):
         self.assertIn(f"/compare/{BASE}...{HEAD}", request.call_args_list[0].args[0])
         self.assertIn("&lt;img src=x&gt;", summary)
         self.assertNotIn("<img", summary)
+        self.assertIn("<pre>&lt;img src=x&gt; [link](https://example.invalid)\n::warning::untrusted</pre>", summary)
+        self.assertIn(f"| Base | `main` | `{BASE}` |", summary)
+        self.assertIn(f"| Merge-base | — | `{MERGE}` |", summary)
+        self.assertIn(f"| Head | `{BRANCH}` | `{HEAD}` |", summary)
         for sha in (BASE, MERGE, HEAD):
             self.assertIn(sha, summary)
+
+    def test_untrusted_recommendations_stay_inside_one_literal_block(self) -> None:
+        current = EVENT["pull_request"]
+        tip = {"commit": {"sha": BASE}}
+        for report, expected in (
+            ("intro `\n---\n![pixel](https://example.invalid/p.png)\n`", None),
+            ("[click][id]\n\n[id]: https://example.invalid\n\n```\nwww.example.invalid", None),
+            ('</pre><img src="x"> & <script>alert(1)</script>',
+             "&lt;/pre&gt;&lt;img src=&quot;x&quot;&gt; &amp; &lt;script&gt;alert(1)&lt;/script&gt;"),
+        ):
+            with self.subTest(report=report), patch.object(
+                pr_review, "get_json", side_effect=[COMPARISON, current, tip,
+                                                   {**RESPONSE, "recommendation": report}, current, tip],
+            ):
+                summary = self.review()
+                self.assertEqual(summary.split("### Findings\n\n", 1)[1], f"<pre>{expected or report}</pre>\n")
 
     def test_stale_events_and_reviews_are_rejected(self) -> None:
         current = EVENT["pull_request"]

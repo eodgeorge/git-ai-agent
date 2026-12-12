@@ -110,8 +110,11 @@ def run(event: dict, repository: str, service: str, alias: str, github_credentia
     report = recommendation(result, branch, base, merge, head)
     confirm_current()
     return (f"## Advisory Git AI Agent review\n\n"
-            f"- Base: `{base}`\n- Merge-base: `{merge}`\n- Head: `{head}`\n\n"
-            f"<pre>{escape(report)}</pre>\n")
+            f"| Comparison | Reference | Commit |\n| --- | --- | --- |\n"
+            f"| Base | `main` | `{base}` |\n"
+            f"| Merge-base | — | `{merge}` |\n"
+            f"| Head | `{branch}` | `{head}` |\n\n"
+            f"### Findings\n\n<pre>{escape(report)}</pre>\n")
 
 
 def main() -> int:

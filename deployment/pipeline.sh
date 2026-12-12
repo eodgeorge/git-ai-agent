@@ -86,6 +86,12 @@ if [[ $1 == plan ]]; then
   [[ $image == "$prefix@"* && ${image##*@} =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Invalid image digest."
 
   # The read-only planner does not write state locks. Apply locks and rejects stale saved plans.
+  if [[ -n ${GIT_AI_REVIEW_MAX_FILES:-} ]]; then
+    export TF_VAR_review_max_files="$GIT_AI_REVIEW_MAX_FILES"
+  fi
+  if [[ -n ${GIT_AI_REVIEW_MAX_EXCERPT_CHARS:-} ]]; then
+    export TF_VAR_review_max_excerpt_chars="$GIT_AI_REVIEW_MAX_EXCERPT_CHARS"
+  fi
   private "Terraform plan failed. Reproduce privately with operator access." "${tf[@]}" plan -lock=false \
     -var="project_id=$PROJECT" -var="region=$REGION" -var=environment=production \
     -var=deletion_protection=true -var="image=$image" -out="$plan"

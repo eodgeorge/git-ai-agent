@@ -68,3 +68,23 @@ variable "deletion_protection" {
   type        = bool
   default     = true
 }
+
+variable "review_max_files" {
+  description = "Maximum changed files reviewed per hosted request (within the 48 KiB aggregate budget)."
+  type        = number
+  default     = 8
+  validation {
+    condition     = var.review_max_files >= 1 && var.review_max_files <= 24 && floor(var.review_max_files) == var.review_max_files
+    error_message = "Set review_max_files to an integer between 1 and 24."
+  }
+}
+
+variable "review_max_excerpt_chars" {
+  description = "Maximum excerpt characters retained per reviewed file (within the 48 KiB aggregate budget)."
+  type        = number
+  default     = 2048
+  validation {
+    condition     = var.review_max_excerpt_chars >= 1 && var.review_max_excerpt_chars <= 8192 && floor(var.review_max_excerpt_chars) == var.review_max_excerpt_chars
+    error_message = "Set review_max_excerpt_chars to an integer between 1 and 8192."
+  }
+}

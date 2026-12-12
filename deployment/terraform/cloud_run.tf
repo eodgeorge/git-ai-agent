@@ -65,6 +65,14 @@ resource "google_cloud_run_v2_service" "review" {
         name  = "GOOGLE_CLOUD_PROJECT"
         value = local.project
       }
+      env {
+        name  = "GIT_AI_REVIEW_MAX_FILES"
+        value = tostring(var.review_max_files)
+      }
+      env {
+        name  = "GIT_AI_REVIEW_MAX_EXCERPT_CHARS"
+        value = tostring(var.review_max_excerpt_chars)
+      }
     }
   }
 

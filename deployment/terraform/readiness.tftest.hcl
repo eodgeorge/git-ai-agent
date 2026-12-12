@@ -40,8 +40,21 @@ run "production_addresses_and_bounds" {
     condition = (
       google_cloud_run_v2_service.review[0].template[0].containers[0].startup_probe[0].http_get[0].path == "/health" &&
       google_cloud_run_v2_service.review[0].template[0].containers[0].liveness_probe[0].http_get[0].path == "/health" &&
-      google_cloud_run_v2_service.review[0].template[0].containers[0].image == var.image
+      google_cloud_run_v2_service.review[0].template[0].containers[0].image == var.image &&
+      { for entry in google_cloud_run_v2_service.review[0].template[0].containers[0].env : entry.name => entry.value }["GIT_AI_REVIEW_MAX_FILES"] == "8" &&
+      { for entry in google_cloud_run_v2_service.review[0].template[0].containers[0].env : entry.name => entry.value }["GIT_AI_REVIEW_MAX_EXCERPT_CHARS"] == "2048"
     )
-    error_message = "The revision must pair the immutable image with both corrected health probes."
+    error_message = "The revision must pair the immutable image with both corrected health probes and default review limits."
   }
+}
+
+run "out_of_bounds_review_limits_fail_validation" {
+  command = plan
+  variables {
+    image                    = "europe-west2-docker.pkg.dev/agent-k8s-management-516108/ai-proj-git-ai-agent/git-ai-agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    review_max_files         = 25
+    review_max_excerpt_chars = 8193
+  }
+
+  expect_failures = [var.review_max_files, var.review_max_excerpt_chars]
 }
