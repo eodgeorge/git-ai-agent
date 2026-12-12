@@ -218,14 +218,15 @@ class WorkerTests(IsolatedAsyncioTestCase):
             refs = {"base": "main", "head": HEAD, "base_sha": "a" * 40,
                     "merge_base_sha": "c" * 40, "head_sha": "b" * 40}
             evidence = {"success": True, "branch": HEAD, "comparison": refs,
-                        "changes": [{"path": "notes.txt", "evidence": {"head": "Curated note"}}]}
+                        "changes": [{"path": "deployment/settings.yaml",
+                                     "evidence": {"head": "resources:\n  limits:\n    memory: 512Mi\n"}}]}
 
             async def generate(_model, request, stream=False):
                 requests.append(request)
                 if len(requests) == 1:
                     part = types.Part.from_function_call(name="inspect_repository", args={})
                 else:
-                    part = types.Part(text="Review the curated note.")
+                    part = types.Part(text="Review the workload resource settings.")
                 yield LlmResponse(content=types.Content(role="model", parts=[part]),
                                   finish_reason=types.FinishReason.STOP)
 
@@ -233,8 +234,10 @@ class WorkerTests(IsolatedAsyncioTestCase):
                   patch.object(cloud_review, "compare", return_value=(evidence, refs)),
                   patch.object(Gemini, "generate_content_async", generate)):
                 result = await cloud_review._worker(repo, "owner/project", "main", HEAD)
-            self.assertEqual(result, {"recommendation": "Review the curated note.", **refs})
+            self.assertEqual(result, {"recommendation": "Review the workload resource settings.", **refs})
             self.assertEqual(len(requests), 2)
+            self.assertIn("Check resource quantities, units, and case-sensitive\nsuffixes.",
+                          requests[1].config.system_instruction)
             self.assertEqual(requests[1].contents[-1].parts[0].function_response.response, evidence)
             self.assertEqual(list(repo.iterdir()), [])
             git.assert_not_called()
