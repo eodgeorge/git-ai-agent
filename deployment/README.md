@@ -217,6 +217,56 @@ curl --fail-with-body -X POST -G --data-urlencode "head=$FEATURE" \
 
 The response identifies the exact base, merge-base and head SHAs.
 
+## Advisory GitHub PR reviews
+
+The `Advisory PR review` workflow runs on opened, reopened and updated same-repository PRs into `main`. It checks out the trusted base commit and excludes forks before authentication. A separate federation pool and reviewer account limit trust to the repository and owner IDs, the `pull_request_target` event, and the exact workflow on `main`. The reviewer only receives Cloud Run Invoker access on the existing service. Planner and deployer trust and production approvals are unchanged. The result is an advisory job summary. Keep it outside required checks.
+
+Before enabling reviews, merge the reviewed workflow to protected `main`. Leave `GIT_AI_PR_REVIEW_ENABLED` unset until provisioning is complete. Use the same operator credentials, inputs and state directories as the existing production bootstrap.
+
+1. From the repository root, review and apply the identity-bootstrap plan. Expect the reviewer account, separate pool and provider, and reviewer federation binding. Stop if the plan changes existing deployment trust or permissions.
+
+   ```bash
+   terraform -chdir=deployment/identity-bootstrap plan -out=reviewer.tfplan
+   terraform -chdir=deployment/identity-bootstrap show reviewer.tfplan
+   terraform -chdir=deployment/identity-bootstrap apply reviewer.tfplan
+   ```
+
+2. Add `serviceAccount:<reviewer_service_account output>` to the complete `invokers` list in the existing application inputs in `deployment/terraform/operator.tfvars`. Preserve the live image digest, alias configuration, and every existing invoker. Review an operator plan that changes only the existing service's invoker binding. That binding is authoritative, so use the application root to manage it.
+
+   ```bash
+   terraform -chdir=deployment/terraform plan -var-file=operator.tfvars -out=reviewer-invoker.tfplan
+   terraform -chdir=deployment/terraform show reviewer-invoker.tfplan
+   terraform -chdir=deployment/terraform apply reviewer-invoker.tfplan
+   ```
+
+3. Mirror the updated invoker list in `GIT_AI_INVOKERS` so future deploys preserve it. Keep the rollout disabled until the live test is approved. Set `GIT_AI_REVIEW_ALIAS` to the existing alias for this repository and base `main`. From the same operator shell used for production setup, with `GIT_AI_INVOKERS` set to the complete approved JSON list:
+
+   ```bash
+   (
+     set -euo pipefail
+     PROVIDER="$(terraform -chdir=deployment/identity-bootstrap output -raw review_workload_identity_provider)"
+     REVIEWER="$(terraform -chdir=deployment/identity-bootstrap output -raw reviewer_service_account)"
+     REVIEW_URL="$(terraform -chdir=deployment/terraform output -raw url)"
+     test -n "$PROVIDER" && test -n "$REVIEWER" && test -n "$REVIEW_URL" || exit 1
+     jq -e --arg member "serviceAccount:$REVIEWER" 'type == "array" and index($member) != null' <<< "$GIT_AI_INVOKERS" >/dev/null
+     gh variable set GIT_AI_INVOKERS --repo "$GITHUB_REPOSITORY_SLUG" --body "$GIT_AI_INVOKERS"
+     gh variable set GCP_REVIEW_WIF_PROVIDER --repo "$GITHUB_REPOSITORY_SLUG" --body "$PROVIDER"
+     gh variable set GCP_REVIEWER_SA --repo "$GITHUB_REPOSITORY_SLUG" --body "$REVIEWER"
+     gh variable set GIT_AI_REVIEW_URL --repo "$GITHUB_REPOSITORY_SLUG" --body "$REVIEW_URL"
+     gh variable set GIT_AI_REVIEW_ALIAS --repo "$GITHUB_REPOSITORY_SLUG" --body git-ai-agent
+     gh variable list --repo "$GITHUB_REPOSITORY_SLUG"
+   )
+   ```
+
+4. After approval for live Gemini validation, enable the workflow and open or reopen one reviewed same-repository PR into `main`. Keep its head and base stable during the run. Compare the three full SHAs in the Actions summary with the PR's head, main tip and GitHub comparison merge-base. Check that the recommendation appears only in the summary. Confirm a fork PR skips the job before auth. Disable the workflow through the enable variable if a rollout must pause.
+
+   ```bash
+   gh variable set GIT_AI_PR_REVIEW_ENABLED --repo "$GITHUB_REPOSITORY_SLUG" --body true
+   gh run list --workflow pr-review.yml --repo "$GITHUB_REPOSITORY_SLUG"
+   ```
+
+The hosted API takes a branch name and resolves its own comparison. The workflow verifies the event against current PR and base metadata before the request, compares returned SHAs with GitHub's pinned comparison, and rechecks current state before publishing the summary. If refs move, the result is discarded. A request already in flight may still incur inference charges. There is no automatic retry. The service-level role can invoke any alias configured for this service. The workflow always calls the configured GitHub repository alias.
+
 ## Rollback and teardown
 
 Pause or cancel queued GitHub production runs before an operator rollback. For rollback, keep the previous approved digest available, set it in `operator.tfvars`, and restore both probe paths from the same known-good configuration. Review and apply the combined in-place Terraform plan. Confirm revision readiness and traffic allocation. Rolling back to the prior revision may restore application availability and will retain its known external `/healthz` limitation.

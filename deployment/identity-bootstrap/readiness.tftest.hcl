@@ -38,6 +38,28 @@ run "restricted_main_workflow_and_environment" {
   }
 }
 
+run "review_federation_is_separate_and_restricted" {
+  command = plan
+
+  assert {
+    condition = (
+      google_iam_workload_identity_pool.review.workload_identity_pool_id != google_iam_workload_identity_pool.github.workload_identity_pool_id &&
+      google_service_account_iam_member.review_federation.role == "roles/iam.workloadIdentityUser" &&
+      alltrue([
+        for claim in [
+          "assertion.repository_id == '12345'",
+          "assertion.repository_owner_id == '67890'",
+          "assertion.ref == 'refs/heads/main'",
+          "assertion.base_ref == 'main'",
+          "assertion.event_name == 'pull_request_target'",
+          "assertion.workflow_ref == 'example/git-ai-agent/.github/workflows/pr-review.yml@refs/heads/main'",
+        ] : strcontains(google_iam_workload_identity_pool_provider.review.attribute_condition, claim)
+      ])
+    )
+    error_message = "Reviewer federation must use separate, base-workflow-only trust."
+  }
+}
+
 run "scoped_deployer_registry_and_planner_upload_permissions" {
   command = apply
 
@@ -54,6 +76,13 @@ run "scoped_deployer_registry_and_planner_upload_permissions" {
     values = {
       name   = "projects/agent-k8s-management-516108/serviceAccounts/git-ai-agent-planner@agent-k8s-management-516108.iam.gserviceaccount.com"
       member = "serviceAccount:git-ai-agent-planner@agent-k8s-management-516108.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
+    target = google_service_account.reviewer
+    values = {
+      name = "projects/agent-k8s-management-516108/serviceAccounts/git-ai-agent-reviewer@agent-k8s-management-516108.iam.gserviceaccount.com"
     }
   }
 
