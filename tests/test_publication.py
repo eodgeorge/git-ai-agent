@@ -233,6 +233,50 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(PublicationError, "history contains blocked"):
             make_plan(state, self.destination(state), (), None, push_only=True, bootstrap=True)
 
+    def test_numbering_includes_divergent_local_and_remote_tracking_branches(self) -> None:
+        self.assertEqual(next_number(self.state()), 1)
+        git(self.repo, "init", "--initial-branch=ai-proj/reviewer")
+        self.assertEqual(next_number(self.state()), 1)
+        git(self.repo, "commit", "--allow-empty", "-m", "ai-proj:5-Common base")
+        base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "commit", "--allow-empty", "-m", "ai-proj:90")
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        other = git(self.repo, "commit-tree", tree, "-p", base, "-m", "ai-proj:6-Validation")
+        excluded = git(self.repo, "commit-tree", tree, "-p", base, "-m", "ai-proj:99-Excluded")
+        git(self.repo, "tag", "excluded", excluded)
+        git(self.repo, "update-ref", "refs/notes/excluded", excluded)
+        self.assertEqual(next_number(self.state()), 6)
+        git(self.repo, "branch", "ai-proj/validation", other)
+        self.assertEqual(next_number(self.state()), 7)
+        git(self.repo, "update-ref", "refs/remotes/origin/ai-proj/validation", other)
+        git(self.repo, "branch", "-D", "ai-proj/validation")
+        self.assertEqual(next_number(self.state()), 7)
+
+    def test_numbering_drift_after_approval_stops_before_staging(self) -> None:
+        from src.publication_repo import changed_file
+
+        self.published_feature(publish=False)
+        git(self.repo, "commit", "--allow-empty", "-m", "ai-proj:5-Common base")
+        (self.repo / "readme.txt").write_text("Approved bytes\n")
+        state = self.state()
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        other = git(self.repo, "commit-tree", tree, "-m", "ai-proj:6-Validation")
+        plan = make_plan(state, self.destination(state), ("readme.txt",), "Review")
+        self.assertEqual(plan.message, "ai-proj:6-Review")
+        attempts: list[str] = []
+
+        def advance_ref(current, path):
+            git(self.repo, "update-ref", "refs/remotes/origin/ai-proj/validation", other)
+            return changed_file(current, path)
+
+        # Simulate a concurrent ref update after the general state checks.
+        with (patch("src.publication.changed_file", side_effect=advance_ref),
+              self.assertRaisesRegex(PublicationError, "Commit sequence changed.*fresh approval")):
+            execute(self.client, plan, plan.challenge, interactive=True, write_attempts=attempts)
+        self.assertEqual(self.state().head, state.head)
+        self.assertFalse(self.state().staged)
+        self.assertEqual(attempts, [])
+
     def test_python_runtime_credential_handling_still_withholds_model_evidence(self) -> None:
         field = "token"
         expressions = (

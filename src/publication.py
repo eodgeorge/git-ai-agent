@@ -384,6 +384,8 @@ def execute(
         for path, digest in plan.files:
             if path not in current.changes or changed_file(current, path)[0] != digest:
                 raise PublicationError("Approved worktree content changed before staging.")
+        if not plan.message.startswith(f"ai-proj:{next_number(current)}-"):
+            raise PublicationError("Commit sequence changed before staging. Obtain fresh approval.")
         attempts.append("staging")
         _stage_paths(repo, plan)
         print("Completed: staged and verified approved paths.", flush=True)

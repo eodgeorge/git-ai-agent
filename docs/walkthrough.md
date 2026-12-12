@@ -98,3 +98,15 @@ Follow the [reusable publication commands](publication_plan.md#run-and-review) w
 Review the file selection and outgoing commits locally, including the dynamically numbered commit message. Approve the publication challenge, then inspect the exact PR payload and separately approve it. Check the verified upstream and open PR metadata in `/tmp/git-ai-publication.*/execution.log`. ADK review output, when used, is in `review.log` in the same private directory. Review and merge manually in GitHub. If a step fails, use the applicable recovery command in the [publication plan](publication_plan.md).
 
 Local feature validation started from a clean `ai-proj/branch-pr-management` checkout. The baseline passed 25 tests. After implementation, `.venv/bin/python -m unittest discover -s tests -v` passed 33 tests with status `0`. `bash -n scripts/publish.sh`, `bash -n scripts/acceptance.sh` and `git diff --check` also returned `0`. Feature publication and PR recovery used disposable Git repositories and mocked GitHub API responses. Live Kubernetes acceptance remains an operator step.
+
+## Hosted review evaluation — 2026-12-11
+
+**Outcome.** Infrastructure passed. Review accuracy was a **false negative**.
+
+**Expected.** Identify `tests/fixtures/workload-resources.yaml` and `resources.limits.memory`, explain that `400m` represents 0.4 bytes, and recommend the intended `400Mi`.
+
+**Actual.** The Gemini recommendation identified the correct file and quoted the memory field and value from the committed manifest. It focused on the omitted memory request and missed the unit error. It made no unsupported claims about observed cluster behavior.
+
+**Verification.** The authenticated request returned HTTP 200 in 36.68 seconds. Base and merge-base both matched `a5a80326d792d78ca345f87877db2c799e48120e`. The returned head matched `4d38c2b978a86f6feabe454e741b7dddb88ac913`. Cloud Logging correlated the request with the `repository_review` outcome `completed` on the same instance and revision, `ai-proj-git-ai-agent-00003-5lx`.
+
+Private evidence is retained at `~/ai-agent-audit/hosted-review-20261211-initial/` outside the repository.

@@ -537,10 +537,13 @@ def inspection_for_publication(repository: str) -> dict:
 
 
 def next_number(state: RepositoryState) -> int:
-    """Calculate the next sequence from the current branch's subjects only."""
-    if not state.head:
+    """Calculate the next sequence from commits reachable through visible branches."""
+    if not state.initialised:
         return 1
-    subjects = git_read(state.repository, ("log", "--format=%s", state.head, "--")).decode("utf-8", "replace")
+    head = (state.head,) if state.head else ()
+    subjects = git_read(
+        state.repository, ("log", "--format=%s", "--branches", "--remotes", *head, "--"),
+    ).decode("utf-8", "replace")
     highest = max((int(match[1]) for line in subjects.splitlines()
                    if (match := _SEQUENCE.fullmatch(line))), default=0)
     if highest >= 10**18 - 1:
