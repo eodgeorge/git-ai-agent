@@ -161,3 +161,54 @@ esac
                     self.assertFalse((self.root / "applied").exists())
                     expected = "integrity verification failed" if case == "checksum mismatch" else "deployment safeguards"
                     self.assertIn(expected, result.stderr)
+
+    def test_plan_forwards_optional_review_limit_variables_only_when_non_empty(self) -> None:
+        commit = "a" * 40
+        image_prefix = "europe-west2-docker.pkg.dev/fixture-project/ai-proj-git-ai-agent/git-ai-agent"
+        image = f"{image_prefix}@sha256:" + "b" * 64
+        plan = {
+            "errored": False,
+            "planned_values": {"root_module": {"resources": [{"address": SERVICE, "values": {
+                "deletion_protection": True, "invoker_iam_disabled": False,
+                "template": [{"containers": [{"image": image}]}],
+            }}]}},
+            "resource_changes": [{"address": SERVICE, "change": {"actions": ["update"]}}],
+        }
+        (self.root / "fixture.json").write_text(json.dumps(plan))
+        credentials = self.root / "adc.json"
+        credentials.write_text(json.dumps({
+            "type": "external_account",
+            "service_account_impersonation_url": "https://iamcredentials.googleapis.com/fixture",
+        }))
+        self.stub("git", '[[ "$*" == "rev-parse HEAD" ]]\nprintf "%s" "$GITHUB_SHA"\n')
+        self.stub("docker", f'if [[ $1 == image && $2 == inspect ]]; then printf \'%s\' \'["{image}"]\'; fi\n')
+        self.stub("gcloud", 'exit 0\n')
+        self.stub("terraform", """
+[[ $1 == -chdir=deployment/terraform ]]
+case "$2" in
+  init) ;;
+  plan)
+    printf 'files=%s;chars=%s\\n' "${TF_VAR_review_max_files-<unset>}" "${TF_VAR_review_max_excerpt_chars-<unset>}" > recorded_vars
+    out="${@: -1}"
+    cp fixture.json "${out#-out=}"
+    ;;
+  show) cat "$4" ;;
+  *) exit 1 ;;
+esac
+""")
+        base_env = {
+            "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": commit,
+            "GITHUB_RUN_ID": "12", "GITHUB_RUN_ATTEMPT": "1", "PROJECT": "fixture-project",
+            "REGION": "europe-west2", "STATE_BUCKET": "fixture-project-git-ai-production-state",
+            "PLAN_BUCKET": "fixture-project-git-ai-production-plans",
+            "GOOGLE_APPLICATION_CREDENTIALS": str(credentials),
+            "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": str(credentials),
+            "GITHUB_OUTPUT": str(self.root / "output"), "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
+        }
+        empty = self.pipeline("plan", **base_env, GIT_AI_REVIEW_MAX_FILES="", GIT_AI_REVIEW_MAX_EXCERPT_CHARS="")
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual((self.root / "recorded_vars").read_text(), "files=<unset>;chars=<unset>\n")
+
+        configured = self.pipeline("plan", **base_env, GIT_AI_REVIEW_MAX_FILES="16", GIT_AI_REVIEW_MAX_EXCERPT_CHARS="4096")
+        self.assertEqual(configured.returncode, 0, configured.stderr)
+        self.assertEqual((self.root / "recorded_vars").read_text(), "files=16;chars=4096\n")

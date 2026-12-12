@@ -1,8 +1,10 @@
 """Collect bounded, filtered evidence from immutable public GitHub objects."""
 
 from base64 import b64decode
+from difflib import unified_diff
 from hashlib import sha1
 import json
+import os
 import re
 from time import monotonic
 from urllib.parse import quote
@@ -16,7 +18,29 @@ _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_
 _SHA = re.compile(r"[0-9a-f]{40}")
 MAX_DOWNLOAD = 4 * 1024 * 1024
 MAX_ENTRIES = 10_000
-MAX_EXCERPTS = 8
+MAX_EVIDENCE_BYTES = MAX_EVIDENCE
+DEFAULT_REVIEW_FILES = 8
+MAX_REVIEW_FILES = min(24, MAX_FILES)
+DEFAULT_EXCERPT_CHARS = 2048
+MAX_EXCERPT_CHARS = min(8192, MAX_EVIDENCE_BYTES)
+
+
+def _review_limit(name: str, default: int, ceiling: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        value = default
+    return max(1, min(value, max(1, ceiling)))
+
+
+def _review_limits() -> tuple[int, int]:
+    """Return effective file and excerpt caps bounded by the aggregate budget."""
+    file_ceiling = min(MAX_REVIEW_FILES, MAX_FILES)
+    char_ceiling = min(MAX_EXCERPT_CHARS, MAX_EVIDENCE_BYTES)
+    return (
+        _review_limit("GIT_AI_REVIEW_MAX_FILES", DEFAULT_REVIEW_FILES, file_ceiling),
+        _review_limit("GIT_AI_REVIEW_MAX_EXCERPT_CHARS", DEFAULT_EXCERPT_CHARS, char_ceiling),
+    )
 
 
 def valid_repository(value: str) -> bool:
@@ -139,6 +163,71 @@ class PublicGitHub:
         return filtered_text(raw)
 
 
+def _is_readable_entry(entry: tuple[str, str, int | None]) -> bool:
+    mode, _, size = entry
+    return mode in {"100644", "100755"} and size is not None and size <= MAX_FILE
+
+
+def _selection_priority(path: str, before: dict, after: dict) -> tuple[int, str]:
+    """Prioritise regular readable changed files (added, modified, deleted), then sensitive findings."""
+    finding = path_finding(path)
+    present = [tree[path] for tree in (before, after) if path in tree]
+    readable = bool(present) and all(_is_readable_entry(entry) for entry in present)
+    if finding is None and safe_label(path, 1) == path and readable:
+        return (0, path)
+    if finding == "Potential credential material" or safe_label(path, 1) != path:
+        return (1, path)
+    return (2, path)
+
+
+def _unified_diff_text(label: str, before_text: str, after_text: str) -> str:
+    """Build a bounded-context unified diff for a modified text file."""
+    diff_lines = unified_diff(
+        before_text.splitlines(keepends=True),
+        after_text.splitlines(keepends=True),
+        fromfile=f"merge_base/{label}",
+        tofile=f"head/{label}",
+        n=3,
+    )
+    return "".join(
+        line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+        for line in diff_lines
+    )
+
+
+def _bounded_excerpt(text: str, limit: int) -> tuple[str, bool]:
+    return text[:limit], len(text) > limit
+
+
+def _diff_excerpt(diff: str, limit: int) -> tuple[str, bool]:
+    """Return filtered diff text and whether any changed content was lost."""
+    if len(diff) <= limit:
+        return diff, False
+    # Skip the two file headers by position. Changed lines can also start with +++ or ---.
+    lines = diff.splitlines(keepends=True)[2:]
+    compact = "".join(line for line in lines if not line.startswith(" "))
+    if len(compact) <= limit:
+        return compact, False
+    changes = [line for line in lines if line.startswith(("-", "+"))]
+    body = "".join(changes)
+    if len(body) <= limit:
+        return body, False
+
+    # A replacement lists all removals first. Reserve room for both sides
+    # and give unused space on either side to the other.
+    removed = "".join(line for line in changes if line.startswith("-"))
+    added = "".join(line for line in changes if line.startswith("+"))
+    cut = min(len(removed), max(limit // 2, limit - len(added)))
+    prefix = removed[:cut]
+    if prefix and added and not prefix.endswith("\n"):
+        prefix = prefix[:-1] + "\n"
+    return prefix + added[:limit - cut], True
+
+
+def _serialized_bytes(payload: dict) -> int:
+    return len(json.dumps(payload).encode("utf-8"))
+
+
 def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]]:
     """Report the committed changes from the verified merge-base to the pinned head."""
     client = PublicGitHub(repository)
@@ -151,43 +240,142 @@ def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]
             raise ValueError("GitHub returned inconsistent merge-base tree metadata.")
     before, after = ({}, {}) if merge_tree == head_tree else (client.tree(merge_tree), client.tree(head_tree))
     changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
-    changes = []
-    remaining = MAX_EVIDENCE
-    excerpts = 0
-    for number, path in enumerate(changed[:MAX_FILES], 1):
-        label = safe_label(path, number)
-        status = "added" if path not in before else "removed" if path not in after else "modified"
-        item = {"path": label, "status": status, "recommendation": "review"}
-        finding = path_finding(path)
-        if finding or label != path:
-            item["findings"] = [finding or "Filename withheld by local filtering"]
-        elif excerpts < MAX_EXCERPTS:
-            excerpts += 1
-            evidence = {}
-            for side, tree in (("merge_base", before), ("head", after)):
-                if path in tree:
-                    excerpt, reason = client.excerpt(tree[path])
-                    if reason:
-                        item["findings"] = [reason]
-                        break
-                    if excerpt:
-                        evidence[side] = excerpt[:2048]
-            else:
-                if evidence:
-                    item["evidence"] = evidence
-        else:
-            item["findings"] = ["Blob excerpts omitted due to inspection limits"]
-        remaining -= len(json.dumps(item))
-        if remaining < 0:
-            break
-        changes.append(item)
+    file_limit, char_limit = _review_limits()
+    ordered = sorted(changed, key=lambda path: _selection_priority(path, before, after))
+    selected = ordered[:file_limit]
+    omitted_file_limit = max(0, len(ordered) - len(selected))
+
     refs = {"base": safe_label(base, 0), "base_sha": base_sha,
             "merge_base_sha": merge_sha, "head": safe_label(head, 0), "head_sha": head_sha}
     comparison = {key: value[:12] if key.endswith("_sha") else value for key, value in refs.items()}
-    evidence = {"success": True, "branch": refs["head"], "comparison": comparison, "changes": changes,
-                "change_count": len(changed), "limitations": [
-                    "Comparison of the merge-base against the feature head. No index or working-tree changes were inspected.",
-                    "Blob excerpts are bounded and locally filtered. Credential detection is heuristic.",
-                    f"{len(changed) - len(changes)} changed paths omitted due to inspection limits.",
-                ]}
-    return evidence, refs
+
+    def build_evidence(candidate_changes: list[dict], candidate_truncated: int) -> dict:
+        reviewed = len(candidate_changes)
+        excerpted = sum(1 for entry in candidate_changes if "evidence" in entry)
+        withheld = sum(1 for entry in candidate_changes if "evidence" not in entry and "findings" in entry)
+        omitted_budget = max(0, len(selected) - reviewed)
+        omitted_total = max(0, len(changed) - reviewed)
+        limitations = [
+            "Comparison of the merge-base against the feature head. No index or working-tree changes were inspected.",
+            "Blob excerpts are bounded and locally filtered. Credential detection is heuristic.",
+        ]
+        if omitted_budget:
+            limitations.append(
+                f"{omitted_budget} changed paths omitted due to aggregate evidence budget ({MAX_EVIDENCE_BYTES} bytes)."
+            )
+        if omitted_file_limit:
+            limitations.append(
+                f"{omitted_file_limit} changed paths omitted due to file limit ({file_limit})."
+            )
+        if candidate_truncated:
+            limitations.append(f"{candidate_truncated} file excerpts truncated to inspection bounds.")
+        if any(entry.get("changed_content_omitted") for entry in candidate_changes):
+            limitations.append("Truncated diffs marked changed_content_omitted omit some changed text.")
+        if withheld:
+            limitations.append(f"{withheld} file excerpts withheld by local filtering or blob limits.")
+        return {
+            "success": True,
+            "branch": refs["head"],
+            "comparison": comparison,
+            "changes": candidate_changes,
+            "change_count": len(changed),
+            "reviewed_count": reviewed,
+            "excerpted_count": excerpted,
+            "withheld_count": withheld,
+            "skipped_count": omitted_total,
+            "omitted_file_limit_count": omitted_file_limit,
+            "omitted_budget_count": omitted_budget,
+            "truncated_count": candidate_truncated,
+            "limitations": limitations,
+        }
+
+    changes: list[dict] = []
+    truncated = 0
+    for number, path in enumerate(selected, 1):
+        label = safe_label(path, number)
+        status = "added" if path not in before else "removed" if path not in after else "modified"
+        item: dict = {"path": label, "status": status, "recommendation": "review"}
+        finding = path_finding(path)
+        item_truncated = False
+        if finding or label != path:
+            item["findings"] = [finding or "Filename withheld by local filtering"]
+        elif status == "added":
+            excerpt, reason = client.excerpt(after[path])
+            if reason:
+                item["findings"] = [reason]
+            elif excerpt:
+                bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
+                item["evidence"] = {"head": bounded}
+        elif status == "removed":
+            excerpt, reason = client.excerpt(before[path])
+            if reason:
+                item["findings"] = [reason]
+            elif excerpt:
+                bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
+                item["evidence"] = {"merge_base": bounded}
+        elif before[path][1] == after[path][1]:
+            excerpt, reason = client.excerpt(after[path])
+            mode_note = f"File mode changed ({before[path][0]} to {after[path][0]})"
+            if reason:
+                item["findings"] = [reason, mode_note]
+            else:
+                item["mode_change"] = mode_note
+                if excerpt:
+                    bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
+                    item["evidence"] = {"head": bounded}
+        else:
+            before_text, before_reason = client.excerpt(before[path])
+            if before_reason:
+                item["findings"] = [before_reason]
+            else:
+                after_text, after_reason = client.excerpt(after[path])
+                if after_reason:
+                    item["findings"] = [after_reason]
+                else:
+                    diff_text = _unified_diff_text(label, before_text or "", after_text or "")
+                    if diff_text:
+                        safe_diff, diff_reason = filtered_text(diff_text.encode("utf-8"))
+                        if diff_reason:
+                            item["findings"] = [diff_reason]
+                        elif safe_diff:
+                            bounded, omitted = _diff_excerpt(safe_diff, char_limit)
+                            item_truncated = len(bounded) < len(safe_diff)
+                            if omitted:
+                                item["changed_content_omitted"] = True
+                            item["evidence"] = {"diff": bounded}
+                    elif before[path][0] != after[path][0]:
+                        item["mode_change"] = f"File mode changed ({before[path][0]} to {after[path][0]})"
+        if item_truncated:
+            item["truncated"] = True
+
+        candidate_truncated = truncated + (1 if item_truncated else 0)
+        candidate = build_evidence(changes + [item], candidate_truncated)
+        if _serialized_bytes(candidate) > MAX_EVIDENCE_BYTES:
+            if not changes and "evidence" in item:
+                # Ensure a single multi-byte excerpt cannot overflow or drop the only item.
+                key, full_text = next(iter(item["evidence"].items()))
+                low, high = 1, len(full_text)
+                best = None
+                while low <= high:
+                    mid = (low + high) // 2
+                    probe_item = {**item, "truncated": True}
+                    if key == "diff":
+                        sample, omitted = _diff_excerpt(safe_diff, mid)
+                        if omitted:
+                            probe_item["changed_content_omitted"] = True
+                    else:
+                        sample = full_text[:mid]
+                    probe_item["evidence"] = {key: sample}
+                    if _serialized_bytes(build_evidence([probe_item], 1)) <= MAX_EVIDENCE_BYTES:
+                        best = probe_item
+                        low = mid + 1
+                    else:
+                        high = mid - 1
+                if best is not None:
+                    changes.append(best)
+                    truncated = 1
+            break
+        changes.append(item)
+        truncated = candidate_truncated
+
+    return build_evidence(changes, truncated), refs

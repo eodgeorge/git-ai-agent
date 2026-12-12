@@ -105,6 +105,22 @@ class CloudReviewTests(TestCase):
         for key in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_API_KEY", "GH_TOKEN"):
             self.assertNotIn(key, env)
 
+    def test_worker_forwards_review_limit_env_vars_only(self) -> None:
+        with (patch.dict(os.environ, {
+            "GOOGLE_CLOUD_PROJECT": "fixture-project",
+            "GIT_AI_REVIEW_MAX_FILES": "12",
+            "GIT_AI_REVIEW_MAX_EXCERPT_CHARS": "4096",
+            "GOOGLE_API_KEY": "YOUR_API_KEY",
+        }), patch.object(cloud_review.subprocess, "Popen") as popen):
+            process = popen.return_value.__enter__.return_value
+            process.returncode = 0
+            process.communicate.return_value = (b'{"recommendation":"Verified"}', None)
+            cloud_review._run_worker(self.root, self.root, "owner/project", "main", HEAD)
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["GIT_AI_REVIEW_MAX_FILES"], "12")
+        self.assertEqual(env["GIT_AI_REVIEW_MAX_EXCERPT_CHARS"], "4096")
+        self.assertNotIn("GOOGLE_API_KEY", env)
+
 
 class GitHubEvidenceTests(TestCase):
     """Verify pinned refs, byte limits, and credential filtering."""
@@ -159,6 +175,264 @@ class GitHubEvidenceTests(TestCase):
         tree.assert_not_called()
         self.assertEqual(evidence["changes"], [])
         self.assertEqual(refs["merge_base_sha"], merge)
+
+    def test_review_limits_are_bounded_and_invalid_values_use_defaults(self) -> None:
+        from src import github_review
+
+        with patch.dict(os.environ, {"GIT_AI_REVIEW_MAX_FILES": "999", "GIT_AI_REVIEW_MAX_EXCERPT_CHARS": "0"}):
+            self.assertEqual(github_review._review_limit("GIT_AI_REVIEW_MAX_FILES", 8, 24), 24)
+            self.assertEqual(github_review._review_limit("GIT_AI_REVIEW_MAX_EXCERPT_CHARS", 2048, 8192), 1)
+            self.assertEqual(github_review._review_limits(), (24, 1))
+        with patch.dict(os.environ, {"GIT_AI_REVIEW_MAX_FILES": "invalid", "GIT_AI_REVIEW_MAX_EXCERPT_CHARS": "99999"}):
+            self.assertEqual(github_review._review_limits(), (8, 8192))
+        with patch.object(github_review, "MAX_EVIDENCE_BYTES", 1024), patch.dict(
+            os.environ, {"GIT_AI_REVIEW_MAX_FILES": "99", "GIT_AI_REVIEW_MAX_EXCERPT_CHARS": "8192"}
+        ):
+            self.assertEqual(github_review._review_limits(), (24, 1024))
+
+    def test_modified_file_prioritises_changed_lines_and_deleted_regular_files(self) -> None:
+        base, head, base_tree, head_tree, merge, merge_tree = (value * 40 for value in "abcd12")
+        header = "".join(f"line {i:03d}: unchanged context padding\n" for i in range(1, 140))
+        before_mod = (header + "  memory: 400m\n" + "footer: true\n").encode()
+        after_mod = (header + "  memory: 400Mi\n" + "footer: true\n").encode()
+        added_raw = b"new_setting: enabled\n"
+        deleted_raw = b"legacy_setting: removed\n"
+
+        def blob_entry(path: str, raw: bytes) -> tuple[dict, str]:
+            digest = sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+            return {"path": path, "mode": "100644", "type": "blob", "sha": digest, "size": len(raw)}, digest
+
+        mod_b_entry, mod_b_sha = blob_entry("z_app.yaml", before_mod)
+        mod_a_entry, mod_a_sha = blob_entry("z_app.yaml", after_mod)
+        add_entry, add_sha = blob_entry("added.yaml", added_raw)
+        del_entry, del_sha = blob_entry("deleted.yaml", deleted_raw)
+        link_entry = {"path": "a_link", "mode": "120000", "type": "blob", "sha": "e" * 40, "size": 10}
+        responses = {
+            "": {"full_name": "owner/project", "private": False, "visibility": "public"},
+            "/branches/main": {"name": "main", "commit": {"sha": base, "commit": {"tree": {"sha": base_tree}}}},
+            "/branches/ai-proj%2Ffeature": {"name": HEAD, "commit": {"sha": head, "commit": {"tree": {"sha": head_tree}}}},
+            f"/compare/{base}...{head}?per_page=1": {
+                "base_commit": {"sha": base},
+                "merge_base_commit": {"sha": merge, "commit": {"tree": {"sha": merge_tree}}},
+            },
+            f"/git/trees/{merge_tree}?recursive=1": {"sha": merge_tree, "truncated": False, "tree": [
+                mod_b_entry, del_entry,
+            ]},
+            f"/git/trees/{head_tree}?recursive=1": {"sha": head_tree, "truncated": False, "tree": [
+                link_entry, add_entry, mod_a_entry,
+            ]},
+            f"/git/blobs/{mod_b_sha}": {"sha": mod_b_sha, "size": len(before_mod), "encoding": "base64",
+                                       "content": b64encode(before_mod).decode()},
+            f"/git/blobs/{mod_a_sha}": {"sha": mod_a_sha, "size": len(after_mod), "encoding": "base64",
+                                       "content": b64encode(after_mod).decode()},
+            f"/git/blobs/{add_sha}": {"sha": add_sha, "size": len(added_raw), "encoding": "base64",
+                                      "content": b64encode(added_raw).decode()},
+            f"/git/blobs/{del_sha}": {"sha": del_sha, "size": len(deleted_raw), "encoding": "base64",
+                                      "content": b64encode(deleted_raw).decode()},
+        }
+        with (patch.dict(os.environ, {"GIT_AI_REVIEW_MAX_FILES": "3", "GIT_AI_REVIEW_MAX_EXCERPT_CHARS": "400"}),
+              patch.object(PublicGitHub, "_get", side_effect=lambda endpoint, limit: responses[endpoint])):
+            evidence, _ = compare("owner/project", "main", HEAD)
+        changes = {item["path"]: item for item in evidence["changes"]}
+        self.assertEqual(set(changes), {"added.yaml", "deleted.yaml", "z_app.yaml"})
+        self.assertNotIn("a_link", changes)
+        self.assertIn("-  memory: 400m", changes["z_app.yaml"]["evidence"]["diff"])
+        self.assertIn("+  memory: 400Mi", changes["z_app.yaml"]["evidence"]["diff"])
+        self.assertNotIn("line 001:", changes["z_app.yaml"]["evidence"]["diff"])
+        self.assertEqual(changes["added.yaml"]["evidence"]["head"], "new_setting: enabled\n")
+        self.assertEqual(changes["deleted.yaml"]["evidence"]["merge_base"], "legacy_setting: removed\n")
+        self.assertEqual(evidence["reviewed_count"], 3)
+        self.assertEqual(evidence["omitted_file_limit_count"], 1)
+        self.assertEqual(evidence["omitted_budget_count"], 0)
+        self.assertEqual(evidence["truncated_count"], 0)
+
+    def test_aggregate_budget_enforced_with_overhead_and_distinguishes_omissions(self) -> None:
+        from src import github_review
+
+        base, head, base_tree, head_tree, merge, merge_tree = (value * 40 for value in "abcd12")
+        # Include non-ASCII text that expands in json.dumps to exercise encoding overhead.
+        payload_a = ("é" * 200).encode("utf-8")
+        payload_b = ("é" * 200).encode("utf-8")
+        payload_c = b"small c\n"
+        entries = []
+        blobs = {}
+        for name, raw in (("a.txt", payload_a), ("b.txt", payload_b), ("c.txt", payload_c), ("d.txt", payload_c)):
+            digest = sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+            entries.append({"path": name, "mode": "100644", "type": "blob", "sha": digest, "size": len(raw)})
+            blobs[f"/git/blobs/{digest}"] = {
+                "sha": digest, "size": len(raw), "encoding": "base64", "content": b64encode(raw).decode(),
+            }
+        responses = {
+            "": {"full_name": "owner/project", "private": False, "visibility": "public"},
+            "/branches/main": {"name": "main", "commit": {"sha": base, "commit": {"tree": {"sha": base_tree}}}},
+            "/branches/ai-proj%2Ffeature": {"name": HEAD, "commit": {"sha": head, "commit": {"tree": {"sha": head_tree}}}},
+            f"/compare/{base}...{head}?per_page=1": {
+                "base_commit": {"sha": base},
+                "merge_base_commit": {"sha": merge, "commit": {"tree": {"sha": merge_tree}}},
+            },
+            f"/git/trees/{merge_tree}?recursive=1": {"sha": merge_tree, "truncated": False, "tree": []},
+            f"/git/trees/{head_tree}?recursive=1": {"sha": head_tree, "truncated": False, "tree": entries},
+            **blobs,
+        }
+        with (patch.object(github_review, "MAX_EVIDENCE_BYTES", 2400),
+              patch.dict(os.environ, {"GIT_AI_REVIEW_MAX_FILES": "3", "GIT_AI_REVIEW_MAX_EXCERPT_CHARS": "4096"}),
+              patch.object(PublicGitHub, "_get", side_effect=lambda endpoint, limit: responses[endpoint])):
+            evidence, _ = compare("owner/project", "main", HEAD)
+        serialized = json.dumps(evidence).encode("utf-8")
+        self.assertLessEqual(len(serialized), 2400)
+        self.assertEqual(evidence["reviewed_count"], 1)
+        self.assertEqual(evidence["omitted_budget_count"], 2)
+        self.assertEqual(evidence["omitted_file_limit_count"], 1)
+        self.assertEqual(evidence["skipped_count"], 3)
+        self.assertTrue(any("aggregate evidence budget" in line for line in evidence["limitations"]))
+        self.assertTrue(any("file limit" in line for line in evidence["limitations"]))
+
+    def test_long_context_does_not_displace_changed_lines(self) -> None:
+        context = "a" * 2500 + "\n"
+        evidence = self._modified_evidence(context + "memory: 400m\n", context + "memory: 400Mi\n")
+        change = evidence["changes"][0]
+        self.assertIn("-memory: 400m\n+memory: 400Mi", change["evidence"]["diff"])
+        self.assertNotIn("changed_content_omitted", change)
+        self.assertEqual(evidence["truncated_count"], 1)
+
+    def _modified_evidence(self, before: str, after: str, mode: str = "100644") -> dict:
+        with patch("src.github_review.PublicGitHub") as client:
+            api = client.return_value
+            api.resolve.side_effect = [("a" * 40, "base"), ("b" * 40, "head")]
+            api.merge_base.return_value = ("a" * 40, "base")
+            api.tree.side_effect = [
+                {"app.yaml": ("100644", "c" * 40, len(before.encode()))},
+                {"app.yaml": (mode, ("c" if before == after else "d") * 40, len(after.encode()))},
+            ]
+            api.excerpt.side_effect = [(before, None), (after, None)]
+            return compare("owner/project", "main", HEAD)[0]
+
+    def test_empty_mode_change_is_not_withheld(self) -> None:
+        evidence = self._modified_evidence("", "", "100755")
+        self.assertEqual(evidence["withheld_count"], 0)
+        self.assertIn("100644 to 100755", evidence["changes"][0]["mode_change"])
+        self.assertFalse(any("withheld" in note for note in evidence["limitations"]))
+
+    def test_aggregate_budget_preserves_both_sides_of_replacement(self) -> None:
+        with patch("src.github_review.MAX_EVIDENCE_BYTES", 1500):
+            evidence = self._modified_evidence("old 😀\n" * 100, "new 😀\n" * 100)
+        self.assertLessEqual(len(json.dumps(evidence).encode()), 1500)
+        change = evidence["changes"][0]
+        self.assertIn("-old 😀", change["evidence"]["diff"])
+        self.assertIn("+new 😀", change["evidence"]["diff"])
+        self.assertTrue(change["changed_content_omitted"])
+        self.assertEqual(evidence["truncated_count"], 1)
+
+    def test_truncated_diff_and_single_multibyte_excerpt_stay_within_budget(self) -> None:
+        from src import github_review
+
+        base, head, base_tree, head_tree, merge, merge_tree = (value * 40 for value in "abcd12")
+        before_mod = ("old line\n" * 60).encode()
+        after_mod = ("new line\n" * 60).encode()
+        mod_b_sha = sha1(f"blob {len(before_mod)}\0".encode() + before_mod).hexdigest()
+        mod_a_sha = sha1(f"blob {len(after_mod)}\0".encode() + after_mod).hexdigest()
+        emoji_raw = ("😀" * 500).encode("utf-8")
+        emoji_sha = sha1(f"blob {len(emoji_raw)}\0".encode() + emoji_raw).hexdigest()
+
+        def tree_resp(tree_id: str, entries: list[dict]) -> dict:
+            return {"sha": tree_id, "truncated": False, "tree": entries}
+
+        responses = {
+            "": {"full_name": "owner/project", "private": False, "visibility": "public"},
+            "/branches/main": {"name": "main", "commit": {"sha": base, "commit": {"tree": {"sha": base_tree}}}},
+            "/branches/ai-proj%2Ffeature": {"name": HEAD, "commit": {"sha": head, "commit": {"tree": {"sha": head_tree}}}},
+            f"/compare/{base}...{head}?per_page=1": {
+                "base_commit": {"sha": base},
+                "merge_base_commit": {"sha": merge, "commit": {"tree": {"sha": merge_tree}}},
+            },
+            f"/git/trees/{merge_tree}?recursive=1": tree_resp(merge_tree, [
+                {"path": "mod.txt", "mode": "100644", "type": "blob", "sha": mod_b_sha, "size": len(before_mod)},
+            ]),
+            f"/git/trees/{head_tree}?recursive=1": tree_resp(head_tree, [
+                {"path": "mod.txt", "mode": "100644", "type": "blob", "sha": mod_a_sha, "size": len(after_mod)},
+            ]),
+            f"/git/blobs/{mod_b_sha}": {"sha": mod_b_sha, "size": len(before_mod), "encoding": "base64",
+                                       "content": b64encode(before_mod).decode()},
+            f"/git/blobs/{mod_a_sha}": {"sha": mod_a_sha, "size": len(after_mod), "encoding": "base64",
+                                       "content": b64encode(after_mod).decode()},
+        }
+        with (patch.dict(os.environ, {"GIT_AI_REVIEW_MAX_EXCERPT_CHARS": "120"}),
+              patch.object(PublicGitHub, "_get", side_effect=lambda endpoint, limit: responses[endpoint])):
+            evidence, _ = compare("owner/project", "main", HEAD)
+        self.assertEqual(evidence["truncated_count"], 1)
+        self.assertTrue(evidence["changes"][0]["truncated"])
+        change = evidence["changes"][0]
+        self.assertLessEqual(len(change["evidence"]["diff"]), 120)
+        self.assertIn("-old line", change["evidence"]["diff"])
+        self.assertIn("+new line", change["evidence"]["diff"])
+        self.assertTrue(change["changed_content_omitted"])
+        self.assertTrue(any("omit some changed text" in note for note in evidence["limitations"]))
+        self.assertTrue(any("truncated" in line for line in evidence["limitations"]))
+
+        responses[f"/git/trees/{merge_tree}?recursive=1"] = tree_resp(merge_tree, [])
+        responses[f"/git/trees/{head_tree}?recursive=1"] = tree_resp(head_tree, [
+            {"path": "emoji.txt", "mode": "100644", "type": "blob", "sha": emoji_sha, "size": len(emoji_raw)},
+        ])
+        responses[f"/git/blobs/{emoji_sha}"] = {"sha": emoji_sha, "size": len(emoji_raw), "encoding": "base64",
+                                                 "content": b64encode(emoji_raw).decode()}
+        with (patch.object(github_review, "MAX_EVIDENCE_BYTES", 1500),
+              patch.dict(os.environ, {"GIT_AI_REVIEW_MAX_EXCERPT_CHARS": "8192"}),
+              patch.object(PublicGitHub, "_get", side_effect=lambda endpoint, limit: responses[endpoint])):
+            evidence, _ = compare("owner/project", "main", HEAD)
+        self.assertLessEqual(len(json.dumps(evidence).encode("utf-8")), 1500)
+        self.assertEqual(evidence["reviewed_count"], 1)
+        self.assertEqual(evidence["truncated_count"], 1)
+        self.assertLess(len(evidence["changes"][0]["evidence"]["head"]), 500)
+
+    def test_sensitive_paths_and_secret_excerpts_remain_withheld(self) -> None:
+        base, head, base_tree, head_tree, merge, merge_tree = (value * 40 for value in "abcd12")
+        synthetic_value = "sk-" + "x" * 22
+        synthetic_name = "ghp_" + "y" * 22
+        secret_raw = f"api_key: {synthetic_value}\n".encode()
+        secret_sha = sha1(f"blob {len(secret_raw)}\0".encode() + secret_raw).hexdigest()
+        clean_raw = b"ok: true\n"
+        clean_sha = sha1(f"blob {len(clean_raw)}\0".encode() + clean_raw).hexdigest()
+        responses = {
+            "": {"full_name": "owner/project", "private": False, "visibility": "public"},
+            "/branches/main": {"name": "main", "commit": {"sha": base, "commit": {"tree": {"sha": base_tree}}}},
+            "/branches/ai-proj%2Ffeature": {"name": HEAD, "commit": {"sha": head, "commit": {"tree": {"sha": head_tree}}}},
+            f"/compare/{base}...{head}?per_page=1": {
+                "base_commit": {"sha": base},
+                "merge_base_commit": {"sha": merge, "commit": {"tree": {"sha": merge_tree}}},
+            },
+            f"/git/trees/{merge_tree}?recursive=1": {"sha": merge_tree, "truncated": False, "tree": []},
+            f"/git/trees/{head_tree}?recursive=1": {"sha": head_tree, "truncated": False, "tree": [
+                {"path": "config.py", "mode": "100644", "type": "blob", "sha": secret_sha, "size": len(secret_raw)},
+                {"path": f"{synthetic_name}.txt", "mode": "100644", "type": "blob",
+                 "sha": clean_sha, "size": len(clean_raw)},
+                {"path": "safe.txt", "mode": "100644", "type": "blob", "sha": clean_sha, "size": len(clean_raw)},
+            ]},
+            f"/git/blobs/{secret_sha}": {"sha": secret_sha, "size": len(secret_raw), "encoding": "base64",
+                                         "content": b64encode(secret_raw).decode()},
+            f"/git/blobs/{clean_sha}": {"sha": clean_sha, "size": len(clean_raw), "encoding": "base64",
+                                        "content": b64encode(clean_raw).decode()},
+        }
+        with patch.object(PublicGitHub, "_get", side_effect=lambda endpoint, limit: responses[endpoint]):
+            evidence, _ = compare("owner/project", "main", HEAD)
+        serialized = json.dumps(evidence)
+        self.assertNotIn(synthetic_value, serialized)
+        self.assertNotIn(synthetic_name, serialized)
+        self.assertEqual(evidence["excerpted_count"], 1)
+        self.assertEqual(evidence["withheld_count"], 2)
+        self.assertEqual(evidence["omitted_budget_count"], 0)
+        self.assertEqual(evidence["omitted_file_limit_count"], 0)
+        self.assertFalse(any("omitted" in line for line in evidence["limitations"]))
+
+    def test_hosted_instructions_keep_publication_guidance_workstation_only(self) -> None:
+        from git_agent.agent import INSTRUCTION
+
+        hosted, workstation = INSTRUCTION.split("For workstation review", 1)
+        self.assertIn("hosted committed-source review", hosted.lower())
+        self.assertIn("potential operational risks", INSTRUCTION.lower())
+        self.assertIn("observed\nruntime outcomes", INSTRUCTION.lower())
+        for phrase in ("what to stage", "leave staged", "staged and unstaged", "commit message", "uninitialised"):
+            self.assertNotIn(phrase, hosted.lower())
+            self.assertIn(phrase, workstation.lower())
 
     def test_unavailable_ancestry_fails_before_tree_downloads(self) -> None:
         base, head, tree_sha = (value * 40 for value in "abc")

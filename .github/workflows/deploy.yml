@@ -60,6 +60,8 @@ jobs:
         env:
           TF_VAR_repositories: ${{ vars.GIT_AI_REPOSITORIES }}
           TF_VAR_invokers: ${{ vars.GIT_AI_INVOKERS }}
+          GIT_AI_REVIEW_MAX_FILES: ${{ vars.GIT_AI_REVIEW_MAX_FILES }}
+          GIT_AI_REVIEW_MAX_EXCERPT_CHARS: ${{ vars.GIT_AI_REVIEW_MAX_EXCERPT_CHARS }}
         run: bash deployment/pipeline.sh plan
 
   apply:

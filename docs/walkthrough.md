@@ -122,3 +122,7 @@ Private evidence is retained at `~/ai-agent-audit/hosted-review-20261211-initial
 **Review accuracy.** The initial run missed the memory-unit defect and focused on the omitted memory request. The retest identified `tests/fixtures/workload-resources.yaml` and `spec.containers[0].resources.limits.memory`, explained that `400m` represents 0.4 bytes, and recommended `400Mi`. It overstated the certainty of an immediate OOM kill or admission rejection. No cluster behavior was observed.
 
 Private evidence remains outside the repository at `~/ai-agent-audit/hosted-review-20261211-initial/` and `~/ai-agent-audit/hosted-review-20261212-retest/`.
+
+## Automated PR review — PR #8
+
+PR #8 completed automatically through `pull_request_target`. GitHub Actions authenticated with the dedicated reviewer service account through Workload Identity Federation, then invoked the existing Cloud Run review service. The workflow verified the base, merge-base and head commit IDs against GitHub before publishing the result. The review detected the Kubernetes memory quantity defect: `400m` means 0.4 bytes, and recommended `400Mi`. Findings were delivered in the GitHub Actions summary. The recommendation still had technical accuracy limitations because it overstated potential OOM or admission outcomes without observing runtime behavior. The summary presentation could be easier to scan. Fork exclusion is implemented in the workflow but has not yet been validated live.

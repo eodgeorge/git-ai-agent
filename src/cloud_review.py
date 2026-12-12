@@ -64,6 +64,9 @@ def _run_worker(workspace: Path, repo: Path, slug: str, base: str, head: str) ->
         "OTEL_TRACES_EXPORTER": "none", "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    for key in ("GIT_AI_REVIEW_MAX_FILES", "GIT_AI_REVIEW_MAX_EXCERPT_CHARS"):
+        if (value := os.environ.get(key)) is not None:
+            env[key] = value
     with subprocess.Popen(
         [sys.executable, "-m", "src.cloud_review", "--worker", str(repo), slug, base, head],
         cwd=APP_ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

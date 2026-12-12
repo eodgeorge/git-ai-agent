@@ -4,7 +4,7 @@ Cloud Run serves a one-shot, read-only ADK review at `POST /review/<alias>?head=
 
 Configure aliases with a public GitHub owner/repository and a base branch. Every invoker can review every configured alias. Use separate service boundaries for different audiences. The hosted service resolves both branch tips once, then reads immutable trees and verifies selected blob bytes against their Git object IDs. It asks GitHub to compare the pinned commits, then compares the merge-base tree with the feature head tree, equivalent to `git diff base...head`. Changes confined to the base branch stay outside the review. This endpoint accepts no arbitrary prompt, repository URL, filesystem path or credentials.
 
-GitHub requests use anonymous HTTPS GET to the fixed API origin with redirects and proxies disabled. The image contains neither Git nor GitHub CLI, and repository configuration is never executed. The worker uses a fresh temporary workspace and in-memory ADK session. It caps GitHub downloads at 4 MiB and 20 seconds, tree metadata at 10,000 entries per tree, excerpt candidates at eight paths, and the entire worker at 115 seconds. The comparison API response has a 1 MiB cap within the shared download budget. API throttling, missing ancestry, oversized responses, or verification failures stop the review. Application logs contain generic outcomes. Cloud Run request logs can include route and query metadata, so use non-sensitive aliases and public branch names. Credential filtering is heuristic. Workstation inspection and publication remain separate and retain uncommitted-change support.
+GitHub requests use anonymous HTTPS GET to the fixed API origin with redirects and proxies disabled. The image contains neither Git nor GitHub CLI, and repository configuration is never executed. The worker uses a fresh temporary workspace and in-memory ADK session. It caps GitHub downloads at 4 MiB and 20 seconds, tree metadata at 10,000 entries per tree, reviewed files via `GIT_AI_REVIEW_MAX_FILES` at 8 by default (configurable up to 24), excerpt text via `GIT_AI_REVIEW_MAX_EXCERPT_CHARS` at 2,048 characters per file or diff by default (configurable up to 8,192), aggregate serialized evidence at 48 KiB (49,152 bytes including metadata and encoding overhead), and the entire worker at 115 seconds. File selection prioritises regular changed files with readable content across added, modified, and deleted paths, using bounded-context diffs for modified files. Evidence reports reviewed, excerpted, withheld, truncated, file-limit-omitted, and budget-omitted counts. The comparison API response has a 1 MiB cap within the shared download budget. API throttling, missing ancestry, oversized responses, or verification failures stop the review. Application logs contain generic outcomes. Cloud Run request logs can include route and query metadata, so use non-sensitive aliases and public branch names. Credential filtering is heuristic. Workstation inspection and publication remain separate and retain uncommitted-change support.
 
 ## Local validation
 
@@ -88,7 +88,22 @@ invokers = ["user:operator@example.invalid"]
 repositories = {
   selected = { repository = "OWNER/REPOSITORY", base = "main" }
 }
+# Optional hosted review coverage bounds (defaults shown):
+# review_max_files         = 8     # integer 1..24
+# review_max_excerpt_chars = 2048  # integer 1..8192
 ```
+
+#### Hosted review coverage configuration
+
+The Cloud Run service exposes two optional environment variables to control hosted evidence coverage within the fixed 48 KiB (`49,152`-byte) aggregate serialized evidence budget:
+
+- **`GIT_AI_REVIEW_MAX_FILES`**: Default `8`, maximum `24` (clamped to `[1, 24]`; invalid values fall back to `8`).
+- **`GIT_AI_REVIEW_MAX_EXCERPT_CHARS`**: Default `2048`, maximum `8192` (clamped to `[1, 8192]` and bounded by the 48 KiB aggregate serialized evidence budget; invalid values fall back to `2048`).
+
+Even when both variables are set to their maximums, `compare()` enforces the 48 KiB serialized JSON byte limit (including comparison metadata, limitations, and encoding overhead) before accepting each entry and reports budget-related omissions separately from file-limit omissions. Configure these limits through the managed deployment process rather than out-of-band console edits so subsequent Terraform runs preserve them:
+
+- **Operator Terraform runs**: Set `review_max_files` and `review_max_excerpt_chars` in `deployment/terraform/operator.tfvars` (or `TF_VAR_review_max_files` / `TF_VAR_review_max_excerpt_chars`).
+- **Managed GitHub Actions deployments (`.github/workflows/deploy.yml`)**: Set optional repository variables `GIT_AI_REVIEW_MAX_FILES` and `GIT_AI_REVIEW_MAX_EXCERPT_CHARS` (for example with `gh variable set`). `deployment/pipeline.sh` forwards non-empty values to `TF_VAR_review_max_files` and `TF_VAR_review_max_excerpt_chars`; Terraform validates the integer bounds at plan time and Cloud Run passes them into the isolated review worker. Leave them unset to keep the defaults (`8` and `2048`).
 
 ```bash
 terraform -chdir=deployment/terraform plan -var-file=operator.tfvars -out=rollout.tfplan
@@ -220,6 +235,8 @@ The response identifies the exact base, merge-base and head SHAs.
 ## Advisory GitHub PR reviews
 
 The `Advisory PR review` workflow runs on opened, reopened and updated same-repository PRs into `main`. It checks out the trusted base commit and excludes forks before authentication. A separate federation pool and reviewer account limit trust to the repository and owner IDs, the `pull_request_target` event, and the exact workflow on `main`. The reviewer only receives Cloud Run Invoker access on the existing service. Planner and deployer trust and production approvals are unchanged. The result is an advisory job summary. Keep it outside required checks.
+
+Configure the GitHub Actions execution policy `ai-proj-pr-review-policy` with target `.github/workflows/pr-review.yml`, enforcement **Active**, and allowed event `pull_request_target` only. Fork PR exclusion is implemented by the workflow and must be validated independently.
 
 Before enabling reviews, merge the reviewed workflow to protected `main`. Leave `GIT_AI_PR_REVIEW_ENABLED` unset until provisioning is complete. Use the same operator credentials, inputs and state directories as the existing production bootstrap.
 
