@@ -191,7 +191,7 @@ gh workflow run deploy.yml --ref main --repo "$GITHUB_REPOSITORY_SLUG"
 gh run list --workflow deploy.yml --repo "$GITHUB_REPOSITORY_SLUG"
 ```
 
-For the health correction, publish the reviewed branch through the existing Git AI Agent approval workflow, let feature-branch CI pass, and review and merge the PR into `main`. Complete identity bootstrap and GitHub setup before dispatching. Review a saved plan that updates the existing `google_cloud_run_v2_service.review[0]` in place with the corrected image digest and both probes set to `/health`. Apply them together in one revision.
+Production identity bootstrap and the `/health` rollout are complete. For subsequent releases in this environment, follow the existing main-branch dispatch and approval workflow. For a new environment, complete the bootstrap and GitHub setup above before dispatching. Keep the image and both probes compatible in the same Cloud Run revision.
 
 The workflow repeats credential-free CI on the dispatched commit. The planning job builds and smoke-tests the exact image it pushes and plans against that registry digest. Its summary contains the commit, digest, private GCS URI and SHA-256 only. It can plan without a state write or lock. The apply acquires the native GCS lock and Terraform rejects a stale saved plan. The CI/CD workflow serialises production runs. Coordinate operator applies separately.
 
