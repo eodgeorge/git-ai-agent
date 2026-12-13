@@ -245,9 +245,14 @@ def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]
     selected = ordered[:file_limit]
     omitted_file_limit = max(0, len(ordered) - len(selected))
 
-    refs = {"base": safe_label(base, 0), "base_sha": base_sha,
-            "merge_base_sha": merge_sha, "head": safe_label(head, 0), "head_sha": head_sha}
-    comparison = {key: value[:12] if key.endswith("_sha") else value for key, value in refs.items()}
+    # resolve() validates each branch and confirms its exact name on GitHub.
+    # Keep those names for client verification, and filter only the model copy.
+    refs = {"base": base, "base_sha": base_sha,
+            "merge_base_sha": merge_sha, "head": head, "head_sha": head_sha}
+    comparison = {
+        "base": safe_label(base, 0), "head": safe_label(head, 0),
+        "base_sha": base_sha[:12], "merge_base_sha": merge_sha[:12], "head_sha": head_sha[:12],
+    }
 
     def build_evidence(candidate_changes: list[dict], candidate_truncated: int) -> dict:
         reviewed = len(candidate_changes)
@@ -275,7 +280,7 @@ def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]
             limitations.append(f"{withheld} file excerpts withheld by local filtering or blob limits.")
         return {
             "success": True,
-            "branch": refs["head"],
+            "branch": comparison["head"],
             "comparison": comparison,
             "changes": candidate_changes,
             "change_count": len(changed),
