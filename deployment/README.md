@@ -240,7 +240,7 @@ Configure the GitHub Actions execution policy `ai-proj-pr-review-policy` with ta
 
 Before enabling reviews, merge the reviewed workflow to protected `main`. Leave `GIT_AI_PR_REVIEW_ENABLED` unset until provisioning is complete. Use the same operator credentials, inputs and state directories as the existing production bootstrap.
 
-1. From the repository root, review and apply the identity-bootstrap plan. Expect the reviewer account, separate pool and provider, and reviewer federation binding. Stop if the plan changes existing deployment trust or permissions.
+1. From the repository root, review and apply the identity-bootstrap plan. For a new installation expect the reviewer account, separate pool, both review providers and both federation members. For an existing Git reviewer see the Kubernetes instructions below. Stop if the plan changes existing deployment trust or permissions.
 
    ```bash
    terraform -chdir=deployment/identity-bootstrap plan -out=reviewer.tfplan
@@ -283,6 +283,22 @@ Before enabling reviews, merge the reviewed workflow to protected `main`. Leave 
    ```
 
 The hosted API takes a branch name and resolves its own comparison. The workflow verifies the event against current PR and base metadata before the request, compares returned SHAs with GitHub's pinned comparison, and rechecks current state before publishing the summary. If refs move, the result is discarded. A request already in flight may still incur inference charges. There is no automatic retry. The service-level role can invoke any alias configured for this service. The workflow always calls the configured GitHub repository alias.
+
+### Add Kubernetes review to an existing installation
+
+Keep the Git AI Agent bootstrap inputs and state unchanged. With Kubernetes review disabled, inspect the identity-bootstrap plan above. Expect only provider `github-k8s-pr-main`, one additive `roles/iam.workloadIdentityUser` member on the reviewer account and the new provider output. Stop on any other change. Subjects are shared across the review pool. Verify only the two trusted GitHub providers can issue their respective subjects, Git `129409230:1476446214` and Kubernetes `129409230:1477146406`, with no broader grants. Both require `pull_request_target`, main ref and base, and their own exact `.github/workflows/pr-review.yml@refs/heads/main`.
+
+After operator approval and identity apply, verify the existing service Invoker grant and hosted alias `k8s-ai-agent` → `eodgeorge/k8s-ai-agent` on `main`. Skip the application rollout. Protect the workflow and client on main and enforce the execution policy above in the Kubernetes repository. Set its Actions variables only after approval.
+
+| Variable | Value |
+| --- | --- |
+| `GCP_REVIEW_WIF_PROVIDER` | Full `k8s_review_workload_identity_provider` output |
+| `GCP_REVIEWER_SA` | Existing `reviewer_service_account` output |
+| `GIT_AI_REVIEW_URL` | Application `url` output without a trailing slash, also the token audience |
+| `GIT_AI_REVIEW_ALIAS` | `k8s-ai-agent` |
+| `GIT_AI_PR_REVIEW_ENABLED` | Unset or `false` until separate paid review approval, then `true` |
+
+Repeat the same-repository SHA and fork checks in step 4 for Kubernetes. Keep the job advisory.
 
 ## Rollback and teardown
 
