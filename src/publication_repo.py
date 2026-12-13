@@ -22,7 +22,8 @@ from .git_tools import (
     _git, _inspect_change, _parts, _read_process, _tracked_paths, _verify_metadata,
     _worktree_file,
 )
-from .security import filtered_text, has_secret, path_finding, safe_label
+from .runtime_values import CREDENTIAL_KEY, CREDENTIAL_NAME, Provenance, bindings, runtime_binding
+from .security import filtered_text, generation_keys, has_secret, path_finding, safe_label
 
 MAX_CONTENT = 1024 * 1024
 MAX_HISTORY = 256
@@ -38,12 +39,10 @@ _HARD = re.compile(
     r"\b(?:Bearer|Basic)\s+[\w+/=.-]{8,}|://[^\s/@:]+:[^\s/@]+@",
     re.IGNORECASE,
 )
-_CREDENTIAL_NAME = r"(?:[\w-]*[_-])?(?:password|passwd|token|secret|api[_-]?key|private[_-]?key|client[_-]?secret|auth)"
-_CREDENTIAL_KEY = re.compile(_CREDENTIAL_NAME, re.IGNORECASE)
 _LOOKUP_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 _ASSIGNMENT = re.compile(
     r"""(?im)(?:^|(?<=[{,]))[ \t]*(?:export\s+)?(?P<key>["']?"""
-    + _CREDENTIAL_NAME + r"""["']?)[ \t]*[:=][ \t]*(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|[^,\r\n]*)"""
+    + CREDENTIAL_NAME + r"""["']?)[ \t]*[:=][ \t]*(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|[^,\r\n]*)"""
 )
 _PLACEHOLDER = re.compile(
     r"""(?i)(?:\s*|\$\{[A-Z_][A-Z_0-9]*\}|"""
@@ -199,48 +198,75 @@ def _runtime_value(node: ast.expr) -> bool:
             return False
 
 
-def _python_credential_positions(text: str) -> tuple[set[tuple[int, int]], tuple[int, str] | None]:
+@dataclass(frozen=True)
+class Finding:
+    """Location only. Never copy the matched value into a plan or transcript."""
+
+    rule: str
+    line: int
+    column: int
+
+
+def _record(findings: list[Finding] | None, rule: str, line: int, column: int) -> bool:
+    if findings is None:
+        return False
+    if len(findings) >= 128:
+        raise PublicationError("Too many findings for individual review.")
+    findings.append(Finding(rule, line, column + 1))
+    return True
+
+
+def _signatures(text: str, findings: list[Finding] | None, literal: ast.Constant | None = None) -> int | None:
+    """Strong signatures stay final. Only example URLs on reserved .invalid hosts qualify."""
+    if findings is not None and re.search(r"-----BEGIN PGP (?:PRIVATE KEY BLOCK|MESSAGE)-----", text, re.IGNORECASE):
+        raise PublicationError("Protected material cannot be resolved as a false positive.")
+    for match in _HARD.finditer(text):
+        line = literal.lineno if literal else _line_at(text, match.start())
+        if (findings is None or not match[0].startswith("://")
+                or re.match(r"[^/\s]*@", text[match.end():])
+                or not re.match(r"[a-zA-Z0-9.-]+\.invalid(?=[/'\"\s]|$)", text[match.end():])
+                or _HARD.search(match[0][3:])):
+            return line
+        if literal:
+            _record(findings, f"Python example URL at literal offset {match.start()}", line, literal.col_offset)
+        else:
+            start = text.rfind("\n", 0, match.start()) + 1
+            _record(findings, "Example URL", line, len(text[start:match.start()].encode()))
+    return None
+
+
+def _python_credential_positions(text: str, findings: list[Finding] | None = None) -> tuple[set[tuple[int, int]], tuple[int, str] | None]:
     """Find proven Python credential bindings and block literal or ambiguous values."""
     try:
         tree = ast.parse(text)
+        origins = Provenance(tree)
         safe: set[tuple[int, int]] = set()
 
-        def binding(key: ast.AST, name: str, value: ast.expr | None) -> tuple[int, str] | None:
-            if not _CREDENTIAL_KEY.fullmatch(name):
+        def binding(key: ast.expr | ast.arg | ast.keyword, name: str, value: ast.expr | None) -> tuple[int, str] | None:
+            if not CREDENTIAL_KEY.fullmatch(name):
                 return None
-            if value is not None and not _runtime_value(value):
+            if value is not None and not runtime_binding(name, value) and not _runtime_value(value):
                 return key.lineno, "Non-placeholder or ambiguous Python credential value"
+            if origins.origin(value) == "literal":
+                return key.lineno, "Non-placeholder Python credential reference"
             safe.add((key.lineno, key.col_offset))
             return None
 
         for node in ast.walk(tree):
-            pairs: list[tuple[ast.AST, str, ast.expr | None]] = []
-            match node:
-                case ast.Constant(value=value) if isinstance(value, (str, bytes)):
-                    decoded = value if isinstance(value, str) else value.decode("utf-8", "replace")
-                    if _HARD.search(decoded):
-                        return safe, (node.lineno, "Credential signature in Python literal")
-                case ast.Assign(targets=targets, value=value):
-                    pairs.extend((key, key.id if isinstance(key, ast.Name) else key.attr, value)
-                                 for key in targets if isinstance(key, (ast.Name, ast.Attribute)))
-                case ast.AnnAssign(target=ast.Name(id=name) as key, value=value):
-                    pairs.append((key, name, value))
-                case ast.Dict(keys=keys, values=values):
-                    pairs.extend((key, key.value, value) for key, value in zip(keys, values)
-                                 if isinstance(key, ast.Constant) and isinstance(key.value, str))
-                case ast.keyword(arg=str(name), value=value):
-                    pairs.append((node, name, value))
-                case ast.arguments(posonlyargs=posonly, args=args, defaults=defaults,
-                                   kwonlyargs=kwonly, kw_defaults=kwdefaults):
-                    positional = posonly + args
-                    positional_defaults = [None] * (len(positional) - len(defaults)) + defaults
-                    pairs.extend((key, key.arg, value) for key, value in
-                                 zip(positional + kwonly, positional_defaults + kwdefaults))
-                case ast.Compare(left=ast.Name(id=name) as key) if _runtime_value(node):
-                    pairs.append((key, name, None))
+            if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+                value = node.value
+                decoded = value if isinstance(value, str) else value.decode("utf-8", "replace")
+                if _signatures(decoded, findings, node):
+                    return safe, (node.lineno, "Credential signature in Python literal")
+            pairs = list(bindings(node))
+            if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and _runtime_value(node):
+                pairs.append((node.left, node.left.id, None))
             for key, name, value in pairs:
                 if finding := binding(key, name, value):
-                    return safe, finding
+                    if not _record(findings, finding[1], key.lineno, key.col_offset):
+                        return safe, finding
+                    # The text assignment at this exact coordinate is the same binding.
+                    safe.add((key.lineno, key.col_offset))
         return safe, None
     except SyntaxError as error:
         return set(), (error.lineno or 1, "Malformed Python source cannot be screened")
@@ -359,6 +385,10 @@ def _publication_workflow_text(path: str, text: str) -> tuple[str, set[int]]:
 
 def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
     """Distinguish hard exclusions from material eligible for informed review."""
+    return _screen(path, raw, None)
+
+
+def _screen(path: str, raw: bytes, findings: list[Finding] | None) -> tuple[str, str] | None:
     _parts(path)
     name = Path(path).name.lower()
     finding = path_finding(path)
@@ -377,43 +407,41 @@ def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
         return "blocked", "Binary or non-UTF-8 content cannot be screened"
     if _HARD.search(path):
         return "blocked", "Credential signature in path"
-    if signature := _HARD.search(text):
-        return "blocked", f"Credential signature at line {_line_at(text, signature.start())}"
+    if line := _signatures(text, findings):
+        return "blocked", f"Credential signature at line {line}"
     if (manifest := re.search(r"(?mi)^[ \t]*kind[^\S\n]*:[^\S\n]*Secret[^\S\n]*$", text)) and re.search(
         r"(?mi)^\s*(?:data|stringData)\s*:", text
     ):
         return "blocked", f"Kubernetes Secret data manifest at line {_line_at(text, manifest.start())}"
-    positions, python_finding = _python_credential_positions(text) if name.endswith(".py") else (set(), None)
+    positions, python_finding = _python_credential_positions(text, findings) if name.endswith(".py") else (set(), None)
     if python_finding:
         line, reason = python_finding
         return "blocked", f"{reason} at line {line}"
     screening_text, workflow_outputs = _publication_workflow_text(path, text)
+    generated = generation_keys(text) if not name.endswith(".py") else set()
+    if generated is None:
+        return "blocked", "Generated credential exposed by shell output"
     assignments = list(_ASSIGNMENT.finditer(screening_text))
-    line_starts = [0, *(end.end() for end in re.finditer("\n", text))] if positions and assignments else []
-    runtime_line = None
+    line_starts = [0, *(end.end() for end in re.finditer("\n", text))] if assignments else []
     for match in assignments:
         if _PLACEHOLDER.fullmatch(match["value"].strip().strip("\"' ,;")):
             continue
         offset = match.start("key")
-        if offset in workflow_outputs:
+        if offset in workflow_outputs or offset in generated:
             continue
-        if not line_starts:
-            return "blocked", f"Non-placeholder credential assignment at line {_line_at(text, offset)}"
         line = bisect_right(line_starts, offset)
-        if (line, len(text[line_starts[line - 1]:offset].encode("utf-8"))) not in positions:
+        column = len(text[line_starts[line - 1]:offset].encode("utf-8"))
+        if (line, column) not in positions and not _record(findings, "Credential assignment", line, column):
             return "blocked", f"Non-placeholder credential assignment at line {line}"
-        runtime_line = runtime_line or line
     if not path.isprintable():
         return "blocked", "Unsafe filename"
     # Template placeholders have already received the stricter assignment check.
-    _, reason = filtered_text(raw if screening_text is text else screening_text.encode("utf-8"))
-    if reason or has_secret(path):
-        if is_example and assignments and reason and reason.startswith("Possible secret") and not has_secret(path):
+    _, reason = filtered_text(raw if screening_text is text else screening_text.encode("utf-8"), path=path)
+    if reason or has_secret(path, file_path=True):
+        if is_example and assignments and reason and reason.startswith("Possible secret") and not has_secret(path, file_path=True):
             remaining = _ASSIGNMENT.sub("", text)
             if not has_secret(remaining):
                 return None
-        if runtime_line and reason and reason.startswith("Possible secret"):
-            return "review", f"Possible secret; Python credential handling at line {runtime_line}. Review locally."
         return "review", reason or "Filename withheld by local filtering"
     return None
 
@@ -507,13 +535,32 @@ def repository_state(repository: str) -> RepositoryState:
     return RepositoryState(repo, True, branch, head, fingerprint(repository), index, changes, staged, upstream)
 
 
+def _withhold_publication_findings(repo: Path, item: dict) -> None:
+    """A clean diff fragment does not clear a finding in the complete worktree file."""
+    if "evidence" not in item:
+        return
+    try:
+        path = item["path"]
+        raw = _worktree_file(repo, path, read=True, size_limit=MAX_CONTENT)
+        if not publication_risk(path, raw):
+            return
+    except (OSError, InspectionError):
+        pass
+    del item["evidence"]
+    item["recommendation"] = "review"
+    item.setdefault("findings", []).append("Publication content withheld for local review")
+
+
 def inspection_for_publication(repository: str) -> dict:
     """Return the existing filtered Git review or a bounded pre-init inventory."""
     try:
         repo = _authorise(repository)
         if os.path.lexists(repo / ".git"):
             from .git_tools import git_status
-            return git_status(repository)
+            result = git_status(repository)
+            for item in result.get("changes", []):
+                _withhold_publication_findings(repo, item)
+            return result
         end = monotonic() + 20
         paths = sorted(_uninitialised_paths(repo, end))
         changes = []
@@ -522,6 +569,7 @@ def inspection_for_publication(repository: str) -> dict:
             if monotonic() >= end:
                 break
             item = _inspect_change(repo, "??", path, number, end)
+            _withhold_publication_findings(repo, item)
             remaining -= len(json.dumps(item))
             if remaining < 0:
                 break
@@ -563,6 +611,20 @@ def changed_file(state: RepositoryState, path: str) -> tuple[str | None, tuple[s
     except (OSError, InspectionError):
         return None, ("blocked", "File is oversized, unsafe or inaccessible")
     return sha256(raw).hexdigest(), publication_risk(path, raw)
+
+
+def reviewable_findings(state: RepositoryState, path: str, digest: str) -> tuple[Finding, ...]:
+    """Continue past each eligible finding, failing closed on any other block."""
+    if (path not in state.changes or path_finding(path) or show_path(path, 1) != path):
+        raise PublicationError("This path is not eligible for finding review.")
+    raw = _worktree_file(state.repository, path, read=True, size_limit=MAX_CONTENT)
+    if sha256(raw).hexdigest() != digest:
+        raise PublicationError("Content changed during finding review.")
+    findings: list[Finding] = []
+    risk = _screen(path, raw, findings)
+    if not findings or (risk and (risk[0] == "blocked" or not risk[1].startswith("Possible secret"))):
+        raise PublicationError("This file has a non-reviewable exclusion.")
+    return tuple(findings)
 
 
 def conversion_blocks(state: RepositoryState, paths: list[str]) -> set[str]:

@@ -149,7 +149,7 @@ class PublicGitHub:
             files[path] = (mode, _sha(entry["sha"]), size)
         return files
 
-    def excerpt(self, entry: tuple[str, str, int | None]) -> tuple[str | None, str | None]:
+    def excerpt(self, entry: tuple[str, str, int | None], *, path: str = "") -> tuple[str | None, str | None]:
         """Verify the bytes of one bounded regular blob before filtering it."""
         mode, digest, size = entry
         if mode not in {"100644", "100755"} or size is None or size > MAX_FILE:
@@ -160,7 +160,7 @@ class PublicGitHub:
         raw = b64decode("".join(blob["content"].split()), validate=True)
         if len(raw) != size or sha1(f"blob {size}\0".encode() + raw).hexdigest() != digest:
             raise ValueError("GitHub blob contents did not match.")
-        return filtered_text(raw)
+        return filtered_text(raw, path=path)
 
 
 def _is_readable_entry(entry: tuple[str, str, int | None]) -> bool:
@@ -305,21 +305,21 @@ def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]
         if finding or label != path:
             item["findings"] = [finding or "Filename withheld by local filtering"]
         elif status == "added":
-            excerpt, reason = client.excerpt(after[path])
+            excerpt, reason = client.excerpt(after[path], path=path)
             if reason:
                 item["findings"] = [reason]
             elif excerpt:
                 bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
                 item["evidence"] = {"head": bounded}
         elif status == "removed":
-            excerpt, reason = client.excerpt(before[path])
+            excerpt, reason = client.excerpt(before[path], path=path)
             if reason:
                 item["findings"] = [reason]
             elif excerpt:
                 bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
                 item["evidence"] = {"merge_base": bounded}
         elif before[path][1] == after[path][1]:
-            excerpt, reason = client.excerpt(after[path])
+            excerpt, reason = client.excerpt(after[path], path=path)
             mode_note = f"File mode changed ({before[path][0]} to {after[path][0]})"
             if reason:
                 item["findings"] = [reason, mode_note]
@@ -329,17 +329,17 @@ def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]
                     bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
                     item["evidence"] = {"head": bounded}
         else:
-            before_text, before_reason = client.excerpt(before[path])
+            before_text, before_reason = client.excerpt(before[path], path=path)
             if before_reason:
                 item["findings"] = [before_reason]
             else:
-                after_text, after_reason = client.excerpt(after[path])
+                after_text, after_reason = client.excerpt(after[path], path=path)
                 if after_reason:
                     item["findings"] = [after_reason]
                 else:
                     diff_text = _unified_diff_text(label, before_text or "", after_text or "")
                     if diff_text:
-                        safe_diff, diff_reason = filtered_text(diff_text.encode("utf-8"))
+                        safe_diff, diff_reason = filtered_text(diff_text.encode("utf-8"), path=path, diff=True)
                         if diff_reason:
                             item["findings"] = [diff_reason]
                         elif safe_diff:

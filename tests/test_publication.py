@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import json
 import os
@@ -17,7 +18,7 @@ from urllib.parse import urlunsplit
 
 from src import git_tools
 from src.acceptance_session import COMPLETION_KEY, METADATA_KEY
-from src.publication import _recommend, _verify_stage, execute, main, make_plan
+from src.publication import _recommend, _resolve, _review_findings, _verify_stage, execute, main, make_plan
 from src.publication_pr import execute_pr, make_pr_plan, read_test_evidence
 from src.publication_remote import Destination, GitHub, destination_for, github_slug
 from src.publication_repo import (
@@ -200,6 +201,334 @@ class PublicationTests(unittest.TestCase):
         self.assertIsNone(self.state().head)
         self.assertIsNone(self.client.tip(plan.destination, "main"))
 
+    def test_local_finding_review_requires_each_exact_decision(self):
+        self.published_feature(publish=False)
+        path = self.repo / "example.py"
+        field = "token"
+        path.write_text(f'{field} = "synthetic-value"\nclient({field}="other-value")\n')
+        state = self.state()
+        dest = self.destination()
+        selected = (path.name,)
+        out = StringIO()
+
+        def answer(prompt):
+            return "RESOLVE FIXTURE " + out.getvalue().split("Finding ID ")[-1].splitlines()[0]
+
+        with (patch("sys.stdin.isatty", return_value=True), redirect_stdout(out)):
+            with patch("builtins.input", return_value="RESOLVE FIXTURE wrong"), self.assertRaises(PublicationError):
+                _resolve(state, path.name)
+            with patch("builtins.input", side_effect=answer):
+                decisions = _resolve(state, path.name)
+        self.assertEqual(len(decisions), 2)
+        self.assertNotEqual(decisions[0].finding_id, decisions[1].finding_id)
+        self.assertNotIn("synthetic-value", out.getvalue())
+        for invalid in ((), decisions[:1], decisions[::-1], (decisions[0],) * 2):
+            with self.assertRaises(PublicationError):
+                make_plan(state, dest, selected, "Fixture", resolutions=invalid)
+        plan = make_plan(state, dest, selected, "Fixture", resolutions=decisions)
+        self.assertEqual(plan.reviews, selected)
+        with self.assertRaisesRegex(PublicationError, "approval"):
+            execute(self.client, plan, decisions[0].finding_id, interactive=True)
+        first, second = decisions
+        for invalid in ((), (first,), (first, first), (replace(first, justification=""), second),
+                        (replace(first, finding=second.finding), second),
+                        (replace(first, digest="0" * 64), second)):
+            altered = replace(plan, resolutions=invalid)
+            self.assertNotEqual(plan.challenge, altered.challenge)
+            with (self.subTest(count=len(invalid)), patch("src.publication._stage_paths") as stage,
+                  patch("src.publication.git_write") as write):
+                with self.assertRaises(PublicationError):
+                    execute(self.client, altered, altered.challenge, interactive=True)
+                stage.assert_not_called()
+                write.assert_not_called()
+        path.write_text(path.read_text() + "# unrelated change\n")
+        with self.assertRaises(PublicationError):
+            make_plan(self.state(), dest, selected, "Fixture", resolutions=decisions)
+        with self.assertRaisesRegex(PublicationError, "changed"):
+            execute(self.client, plan, plan.challenge, interactive=True)
+        self.assertEqual(self.state().head, state.head)
+        self.assertFalse(self.state().staged)
+
+    def test_resolution_cannot_transfer_to_identical_file_or_outgoing_history(self):
+        self.published_feature(publish=False)
+        field = "password"
+        for name in ("one.txt", "two.txt"):
+            (self.repo / name).write_text(f"{field}=synthetic-value\n")
+        state = self.state()
+        dest = self.destination()
+        out = StringIO()
+        with (patch("sys.stdin.isatty", return_value=True), redirect_stdout(out),
+              patch("builtins.input", side_effect=lambda _: "RESOLVE FIXTURE " +
+                    out.getvalue().split("Finding ID ")[-1].splitlines()[0])):
+            decisions = _resolve(state, "one.txt")
+        for paths in (("two.txt",), ("one.txt", "two.txt"), ("readme.txt",)):
+            with self.subTest(paths=paths), self.assertRaises(PublicationError):
+                make_plan(state, dest, paths, "Fixture", resolutions=decisions)
+        with self.assertRaises(PublicationError):
+            make_plan(state, dest, ("two.txt",), "Fixture",
+                      resolutions=(replace(decisions[0], path="two.txt"),))
+        git(self.repo, "add", "one.txt")
+        git(self.repo, "commit", "-m", "Unpublished example")
+        with self.assertRaisesRegex(PublicationError, "Outgoing history contains blocked content"):
+            make_plan(self.state(), dest, (), None, push_only=True)
+
+    def test_finding_review_rejects_missing_or_ambiguous_input(self):
+        field = "password"
+        name = "example.txt"
+        (self.repo / name).write_text(f"{field}=synthetic-value\n")
+        state = self.state()
+        out = StringIO()
+        with patch("sys.stdin.isatty", return_value=True), redirect_stdout(out):
+            for response in ("", "REVIEWED", "RESOLVE UNKNOWN {id}", "RESOLVE FIXTURE {id} extra",
+                             "RESOLVE FIXTURE {id} RESOLVE RUNTIME {id}"):
+                def answer(prompt, template=response):
+                    code = out.getvalue().split("Finding ID ")[-1].splitlines()[0]
+                    return template.format(id=code)
+                with (self.subTest(response=response), patch("builtins.input", side_effect=answer),
+                      self.assertRaises(PublicationError)):
+                    _resolve(state, name)
+
+    def test_finding_review_never_clears_hard_exclusions(self):
+        field = "password"
+        for name, tail in (
+            (".env", b""),
+            ("example.py", b"bad("),
+            ("binary.txt", b"\xff"),
+            ("mixed.txt", b"ghp_" + b"x" * 32),
+            ("mixed.txt", b"kind: Secret\ndata:\n  key: sample"),
+            ("mixed.txt", b"https://" + b"demo:demo@real.example.org"),
+            ("mixed.txt", b"https://" + b"demo:demo@example.invalid'@remote.example/"),
+            *(("mixed.txt", b"-----BEGIN " + label + b"-----")
+              for label in (b"PGP PRIVATE KEY BLOCK", b"PGP MESSAGE", b"PRIVATE KEY")),
+            ("mixed.txt", b"\x00"),
+            (".git-credentials", b""),
+            ("repositories.local.json", b""),
+        ):
+            with self.subTest(name=name):
+                (self.repo / name).write_bytes(f'{field} = "sample"\n'.encode() + tail)
+                with (patch("sys.stdin.isatty", return_value=True), patch("builtins.input") as prompt,
+                      self.assertRaises(PublicationError)):
+                    _resolve(self.state(), name)
+                prompt.assert_not_called()
+
+    def test_reserved_example_url_still_requires_interactive_review(self):
+        path = self.repo / "guide.md"
+        url = urlunsplit(("https", "demo:sample@example.invalid", "/", "", ""))
+        path.write_text(url)
+        state = self.state()
+        with patch("sys.stdin.isatty", return_value=False), self.assertRaises(PublicationError):
+            _resolve(state, path.name)
+        out = StringIO()
+        with (patch("sys.stdin.isatty", return_value=True), redirect_stdout(out),
+              patch("builtins.input", side_effect=lambda _: "RESOLVE FIXTURE " +
+                    out.getvalue().split("Finding ID ")[-1].splitlines()[0])):
+            decisions = _resolve(state, path.name)
+        self.assertEqual(len(decisions), 1)
+        self.assertNotIn(url, out.getvalue())
+        self.assertIsNone(filtered_text(path.read_bytes(), path=path.name)[0])
+        self.assertIsNotNone(publication_risk(path.name, path.read_bytes()))
+        path.write_text(url + "\n" + "ghp_" + "x" * 32)
+        with patch("sys.stdin.isatty", return_value=True), self.assertRaises(PublicationError):
+            _resolve(self.state(), path.name)
+
+    def _batch_review(self, answer, *, confirm=None, during=None):
+        state = self.state()
+        paths = sorted(state.changes)
+        out = StringIO()
+
+        def respond(prompt):
+            if prompt.startswith("Enter group reasons"):
+                return answer
+            self.assertEqual(prompt, "Batch approval: ")
+            if during:
+                during()
+            if confirm is not None:
+                return confirm
+            return out.getvalue().split("Type exactly: ")[-1].splitlines()[0]
+
+        with (patch("sys.stdin.isatty", return_value=True), redirect_stdout(out),
+              patch("builtins.input", side_effect=respond)):
+            decisions = _review_findings(state, paths, set(paths))
+        return decisions, out.getvalue()
+
+    def test_batch_groups_preserve_all_ids_and_bind_decisions(self):
+        field = "password"
+        url = urlunsplit(("https", "demo:sample@example.invalid", "/", "", ""))
+        (self.repo / "a.py").write_text(f'endpoint = "{url}"\n{field} = "demo"\n')
+        (self.repo / "b.txt").write_text(f"{field}=example-value\n")
+        (self.repo / ".env").write_text("private content")
+        decisions, output = self._batch_review("1-2=FIXTURE 3=DETECTOR")
+        self.assertEqual(len(decisions), 4)
+        self.assertEqual(output.count("Group 1  line 1"), 1)
+        self.assertEqual(output.count("Type exactly: RESOLVE BATCH "), 1)
+        self.assertEqual(len({item.finding_id for item in decisions}), 4)
+        self.assertEqual(len({item.approval for item in decisions}), 1)
+        for item in decisions:
+            self.assertIn(item.finding_id, output)
+        for hidden in (url, "private content", "example-value"):
+            self.assertNotIn(hidden, output)
+        state = self.state()
+        dest = self.destination(state)
+        selected = ("a.py", "b.txt")
+        plan = make_plan(state, dest, selected, "Review", bootstrap=True, resolutions=decisions)
+        self.assertEqual(plan.resolutions, decisions)
+        self.assertNotEqual(plan.challenge, decisions[0].approval)
+        with self.assertRaises(PublicationError):
+            execute(self.client, plan, decisions[0].approval, interactive=True)
+        for changed in (decisions[:-1], decisions[::-1], decisions + decisions[:1],
+                        (replace(decisions[0], justification="RUNTIME"), *decisions[1:]),
+                        (replace(decisions[0], approval=""), *decisions[1:])):
+            with self.assertRaises(PublicationError):
+                make_plan(state, dest, selected, "Review", bootstrap=True, resolutions=changed)
+            altered = replace(plan, resolutions=changed)
+            with self.assertRaises(PublicationError):
+                execute(self.client, altered, altered.challenge, interactive=True)
+        with self.assertRaises(PublicationError):
+            make_plan(state, dest, ("a.py",), "Review", bootstrap=True, resolutions=decisions[:-1])
+        with self.assertRaises(PublicationError):
+            make_plan(state, dest, (*selected, ".env"), "Review", bootstrap=True, resolutions=decisions)
+        subset, _ = self._batch_review("3=DETECTOR")
+        self.assertEqual([item.path for item in subset], ["b.txt"])
+        self.assertNotEqual(subset[0].approval, decisions[0].approval)
+        with self.assertRaises(PublicationError):
+            make_plan(state, dest, selected, "Review", bootstrap=True, resolutions=subset)
+        self.assertFalse(self.client.created)
+        self.assertFalse((self.repo / ".git").exists())
+
+    def test_batch_rejects_invalid_ambiguous_stale_or_unauthorised_approval(self):
+        path = self.repo / "example.txt"
+        field = "password"
+        path.write_text(f"{field}=alpha\n{field}=beta\n")
+        for invalid in ("", "1=FIXTURE", "1-2=UNKNOWN", "0=DETECTOR", "1-3=FIXTURE",
+                        "2-1=FIXTURE", "1-2=RUNTIME 2=FIXTURE", "1-2=FIXTURE 1=FIXTURE",
+                        "01-2=FIXTURE", "1=DETECTOR,2=FIXTURE", "ALL=FIXTURE"):
+            with self.subTest(invalid=invalid), self.assertRaises(PublicationError):
+                self._batch_review(invalid)
+        selection = "1-2=FIXTURE"
+        approved, _ = self._batch_review(selection)
+        for invalid in ("", "REVIEWED", "RESOLVE BATCH wrong", approved[0].approval + " extra"):
+            with self.subTest(invalid=invalid), self.assertRaises(PublicationError):
+                self._batch_review(selection, confirm=invalid)
+        with self.assertRaises(PublicationError):
+            self._batch_review("1-2=DETECTOR", confirm=approved[0].approval)
+        with self.assertRaises(PublicationError):
+            self._batch_review(selection, during=lambda: path.write_text(path.read_text() + "changed\n"))
+        with self.assertRaises(PublicationError):
+            self._batch_review(selection, confirm=approved[0].approval)
+        with (patch("sys.stdin.isatty", return_value=False), patch("builtins.input") as prompt,
+              self.assertRaises(PublicationError)):
+            _review_findings(self.state(), [path.name], {path.name})
+        prompt.assert_not_called()
+        with self.assertRaises(git_tools.InspectionError):
+            self._batch_review(selection, during=lambda: self.allowlist.write_text("[]"))
+
+    def test_cli_batch_demo_keeps_model_and_publication_approval_separate(self):
+        self.published_feature(publish=False)
+        field = "token"
+        url = urlunsplit(("https", "demo:sample@example.invalid", "/", "", ""))
+        (self.repo / "detector.py").write_text(f'{field} = re.compile("pattern")\n')
+        (self.repo / "example.py").write_text(f'url = "{url}"\n{field} = "example-value"\n')
+        (self.repo / "readme.txt").write_text(f"{field}=runtime_lookup()\n")
+        state = self.state()
+        argv = ["publication", str(self.repo), "--report-dir", str(self.base), "--review-findings"]
+        out = StringIO()
+        prompts = []
+
+        def respond(prompt):
+            prompts.append(prompt)
+            if prompt.startswith("Enter group reasons"):
+                return "1=DETECTOR 2-3=FIXTURE 4=RUNTIME"
+            if prompt in ("Batch approval: ", "Approval: "):
+                return out.getvalue().split("Type exactly: ")[-1].splitlines()[0]
+            return {
+                "Enter the configured remote to publish to: ": "origin",
+                "Visibility [private/public, default private]: ": "",
+                "Enter the numbers of the reviewed files to stage (comma separated): ": "1,2,3",
+                "Enter the reviewed commit description without numbering: ": "Review synthetic examples",
+                "Type REVIEWED after checking all selected and restricted items locally: ": "REVIEWED",
+            }[prompt]
+
+        def recommendation(repo, report_dir):
+            evidence = inspection_for_publication(str(repo))
+            self.assertTrue(evidence["success"])
+            self.assertEqual(len(evidence["changes"]), 3)
+            for item in evidence["changes"]:
+                self.assertNotIn("evidence", item)
+            for hidden in (url, "example-value", "runtime_lookup", "RESOLVE BATCH", "DETECTOR"):
+                self.assertNotIn(hidden, json.dumps(evidence))
+
+        with (patch("sys.argv", argv), patch("sys.stdin.isatty", return_value=True),
+              patch("builtins.input", side_effect=respond), patch("src.publication.GitHub", return_value=self.client),
+              patch("src.publication._recommend", side_effect=recommendation) as review,
+              patch("src.publication.execute", return_value=None) as publish,
+              redirect_stdout(out), redirect_stderr(out)):
+            self.assertEqual(main(), 0, out.getvalue())
+        review.assert_called_once()
+        publish.assert_called_once()
+        _, plan, approval = publish.call_args.args
+        self.assertEqual(len(plan.resolutions), 5)
+        self.assertEqual(prompts.count("Batch approval: "), 1)
+        self.assertEqual(prompts.count("Approval: "), 1)
+        self.assertIn("Selected 5 findings in 4 groups.", out.getvalue())
+        self.assertEqual(approval, plan.challenge)
+        self.assertNotEqual(approval, plan.resolutions[0].approval)
+        self.assertEqual(self.state(), state)
+
+    def test_cli_finding_review_preserves_redaction_and_final_approval(self):
+        self.published_feature(publish=False)
+        field = "token"
+        path = self.repo / "readme.txt"
+        path.write_text(f"{field}: synthetic-value\n")
+        out = StringIO()
+        argv = ["publication", str(self.repo), "--report-dir", str(self.base), "--review-findings"]
+
+        def recommendation(repo, report_dir):
+            evidence = inspection_for_publication(str(repo))
+            self.assertTrue(evidence["success"])
+            self.assertNotIn("synthetic-value", json.dumps(evidence))
+            self.assertNotIn("evidence", evidence["changes"][0])
+            self.assertNotIn("FIXTURE", json.dumps(evidence))
+
+        def approve(prompt):
+            if prompt.startswith("Enter group reasons"):
+                return "INDIVIDUAL"
+            if prompt.startswith("Type RESOLVE"):
+                return "RESOLVE FIXTURE " + out.getvalue().split("Finding ID ")[-1].splitlines()[0]
+            if prompt == "Approval: ":
+                return out.getvalue().split("Type exactly: ")[-1].splitlines()[0]
+            return {
+                "Enter the configured remote to publish to: ": "origin",
+                "Visibility [private/public, default private]: ": "",
+                "Enter blocked file numbers for local finding review (comma separated): ": "1",
+                "Enter the numbers of the reviewed files to stage (comma separated): ": "1",
+                "Enter the reviewed commit description without numbering: ": "Verify fixture",
+                "Type REVIEWED after checking all selected and restricted items locally: ": "REVIEWED",
+            }[prompt]
+
+        with (patch("sys.argv", argv), patch("sys.stdin.isatty", return_value=True),
+              patch("builtins.input", side_effect=approve), patch("src.publication.GitHub", return_value=self.client),
+              patch("src.publication._recommend", side_effect=recommendation) as review,
+              redirect_stdout(out), redirect_stderr(out)):
+            self.assertEqual(main(), 0, out.getvalue())
+        review.assert_called_once()
+        self.assertIn("Synthetic non-working example", out.getvalue())
+        self.assertNotIn("synthetic-value", out.getvalue())
+        self.assertEqual(git(self.repo, "show", "HEAD:readme.txt"), path.read_text().strip())
+        self.assertEqual(self.destination().tip, self.state().head)
+
+    def test_publication_withholds_clean_hunk_in_blocked_file(self):
+        self.published_feature(publish=False)
+        field = "token"
+        path = self.repo / "example.py"
+        path.write_text(f'{field} = "fixture"\n' + "context = 1\n" * 24)
+        git(self.repo, "add", path.name)
+        git(self.repo, "commit", "-m", "Fixture")
+        path.write_text(path.read_text() + "# private hunk\n")
+        evidence = inspection_for_publication(str(self.repo))
+        self.assertTrue(evidence["success"])
+        self.assertNotIn("private hunk", json.dumps(evidence))
+        self.assertIn("Publication content withheld", json.dumps(evidence))
+
     def test_hard_exclusions_and_review_omitted_files(self) -> None:
         (self.repo / ".env").write_text("example")
         (self.repo / ".env.example").write_text("API_KEY=YOUR_API_KEY\n")
@@ -345,12 +674,12 @@ class PublicationTests(unittest.TestCase):
         state = self.state()
         destination = self.destination(state)
         plan = make_plan(state, destination, ("runtime.py",), "Review runtime lookup")
-        self.assertIn("runtime.py", plan.reviews)
+        self.assertFalse(plan.reviews)
         git(self.repo, "add", "runtime.py")
         git(self.repo, "commit", "-m", "Add runtime lookup")
         state = self.state()
         history = make_plan(state, self.destination(state), (), None, push_only=True)
-        self.assertEqual(history.reviews, (f"{state.head[:12]}:runtime.py",))
+        self.assertFalse(history.reviews)
 
         path.write_text('token = load("literal-value")\n')
         state = self.state()
