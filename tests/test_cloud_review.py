@@ -14,8 +14,10 @@ from urllib.error import HTTPError
 
 from fastapi.testclient import TestClient
 
+from scripts.pr_review import recommendation
 from src import cloud_review
 from src.github_review import PublicGitHub, compare
+from src.publication_repo import PublicationError
 
 HEAD = "ai-proj/feature"
 TARGETS = json.dumps({"fixture": {"repository": "owner/project", "base": "main"}})
@@ -124,6 +126,47 @@ class CloudReviewTests(TestCase):
 
 class GitHubEvidenceTests(TestCase):
     """Verify pinned refs, byte limits, and credential filtering."""
+
+    def test_exact_response_refs_and_filtered_model_labels(self) -> None:
+        branch = "ai-proj/k8s-review-identity"
+        base, merge, head, tree = (value * 40 for value in "abcd")
+        for base_name, head_name in (("main", branch), (branch, HEAD)):
+            with self.subTest(base=base_name, head=head_name):
+                responses = [
+                    {"full_name": "owner/project", "private": False, "visibility": "public"},
+                    {"name": base_name, "commit": {"sha": base, "commit": {"tree": {"sha": tree}}}},
+                    {"name": head_name, "commit": {"sha": head, "commit": {"tree": {"sha": tree}}}},
+                    {"base_commit": {"sha": base},
+                     "merge_base_commit": {"sha": merge, "commit": {"tree": {"sha": tree}}}},
+                ]
+                with patch.object(PublicGitHub, "_get", side_effect=responses):
+                    evidence, refs = compare("owner/project", base_name, head_name)
+                self.assertEqual(refs, {
+                    "base": base_name, "head": head_name,
+                    "base_sha": base, "merge_base_sha": merge, "head_sha": head,
+                })
+                self.assertNotIn(branch, json.dumps(evidence))
+                self.assertEqual(evidence["branch"], evidence["comparison"]["head"])
+                field = "head" if head_name == branch else "base"
+                self.assertEqual(evidence["comparison"][field], "[withheld filename 0]")
+                if base_name == "main":
+                    response = {**refs, "recommendation": "Checked"}
+                    self.assertEqual(recommendation(response, branch, base, merge, head), "Checked")
+
+    def test_invalid_or_unconfirmed_refs_cannot_become_metadata(self) -> None:
+        with patch.object(PublicGitHub, "verify_repository"), patch.object(PublicGitHub, "_get") as get:
+            for invalid in ("feature/../main", "feature/ghp_" + "x" * 36):
+                get.reset_mock()
+                with self.assertRaises(PublicationError):
+                    compare("owner/project", invalid, HEAD)
+                get.assert_not_called()
+                get.return_value = {"name": "main", "commit": {"sha": "a" * 40, "commit": {"tree": {"sha": "b" * 40}}}}
+                with self.assertRaises(PublicationError):
+                    compare("owner/project", "main", invalid)
+                get.assert_called_once()
+            get.return_value = {"name": "different"}
+            with self.assertRaisesRegex(ValueError, "different branch"):
+                compare("owner/project", "main", HEAD)
 
     def test_comparison_reads_pinned_trees_and_verifies_only_eligible_blobs(self) -> None:
         base, head, base_tree, head_tree, merge, merge_tree = (value * 40 for value in "abcd12")
