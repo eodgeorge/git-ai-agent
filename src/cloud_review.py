@@ -15,7 +15,8 @@ from threading import Lock
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from src.github_review import compare, valid_repository
+from src.acceptance_session import FAILURES, MAX_MODEL_CALLS, TOKEN_FIELDS, completed_review, review_metadata
+from src.github_review import EvidenceFilterError, compare, valid_repository
 from src.publication_repo import PublicationError, validate_branch
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +53,46 @@ def healthy() -> dict[str, str]:
     return {"status": "ok"}
 
 
+class ReviewFailure(ValueError):
+    """Carry only validated diagnostic fields to the request log."""
+
+    def __init__(self, stage: str, reason: str = "execution_error", **fields):
+        super().__init__("Review failed.")
+        self.fields = {"stage": stage, "failure_reason": reason, **fields}
+
+
+def _worker_failure(data: dict) -> ReviewFailure:
+    """Rebuild the log from fixed vocabulary and bounded integers only."""
+    stage = data.get("stage")
+    reason = data.get("failure_reason")
+    if stage not in ("worker_setup", "repository_comparison", "evidence_filtering", "adk_execution",
+                     "completion_verification", "recommendation_filtering", "worker_response"):
+        return ReviewFailure("worker_response")
+    if not isinstance(reason, str) or (reason not in FAILURES and reason not in (
+        "recommendation_filtered", "recommendation_too_large",
+    )):
+        return ReviewFailure("worker_response")
+    calls = data.get("model_calls")
+    if not isinstance(calls, list) or len(calls) > MAX_MODEL_CALLS or not all(isinstance(c, dict) for c in calls):
+        return ReviewFailure(stage, reason)
+    safe_calls = []
+    for call in calls:
+        finish = call.get("finish_reason")
+        usage = call.get("token_counts")
+        safe_calls.append({
+            "finish_reason": finish if finish in (
+                "STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST",
+                "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL",
+                "TOO_MANY_TOOL_CALLS", "FINISH_REASON_UNSPECIFIED",
+            ) else None,
+            "token_counts": {
+                key: n if isinstance(usage, dict) and type(n := usage.get(key)) is int and 0 <= n <= 10_000_000 else None
+                for key in TOKEN_FIELDS
+            },
+        })
+    return ReviewFailure(stage, reason, model_call_count=len(calls), model_calls=safe_calls)
+
+
 def _run_worker(workspace: Path, repo: Path, slug: str, base: str, head: str) -> dict:
     """Bound one process and its Git children, with only keyless ADC settings."""
     project = os.environ.get("GOOGLE_CLOUD_PROJECT", "")
@@ -78,11 +119,19 @@ def _run_worker(workspace: Path, repo: Path, slug: str, base: str, head: str) ->
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
             raise
-    if process.returncode or len(output) > MAX_RESPONSE:
-        raise ValueError("Review did not complete.")
-    result = json.loads(output)
-    if not isinstance(result, dict) or not isinstance(result.get("recommendation"), str):
-        raise ValueError("Invalid review response.")
+    if len(output) > MAX_RESPONSE or process.returncode not in (0, 1):
+        raise ReviewFailure("worker_response")
+    try:
+        result = json.loads(output)
+    except (ValueError, RecursionError):
+        raise ReviewFailure("worker_response") from None
+    if not isinstance(result, dict):
+        raise ReviewFailure("worker_response")
+    if process.returncode:
+        raise _worker_failure(result)
+    report = result.get("recommendation")
+    if not isinstance(report, str) or not report.strip() or "stage" in result:
+        raise ReviewFailure("worker_response")
     return result
 
 
@@ -107,6 +156,7 @@ def review(alias: str, request: Request) -> JSONResponse:
         raise HTTPException(400, "Head must differ from the configured base.")
     if not _BUSY.acquire(blocking=False):
         raise HTTPException(429, "A review is already running.")
+    diagnostics = {}
     outcome = "failed"
     try:
         with TemporaryDirectory(prefix="git-ai-review-") as directory:
@@ -118,15 +168,19 @@ def review(alias: str, request: Request) -> JSONResponse:
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except subprocess.TimeoutExpired:
         outcome = "timeout"
+        diagnostics = {"stage": "worker_execution", "failure_reason": "timeout"}
         raise HTTPException(504, "Review exceeded its time limit.") from None
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError) as error:
+        diagnostics = error.fields if isinstance(error, ReviewFailure) else {
+            "stage": "worker_setup", "failure_reason": "execution_error",
+        }
         raise HTTPException(502, "Repository review could not be completed.") from None
     finally:
         _BUSY.release()
-        print(json.dumps({"severity": "INFO", "event": "repository_review", "outcome": outcome}), flush=True)
+        print(json.dumps({"severity": "INFO", "event": "repository_review", "outcome": outcome, **diagnostics}), flush=True)
 
 
-async def _worker(repo: Path, slug: str, base: str, head: str) -> dict:
+async def _worker(repo: Path, slug: str, base: str, head: str, diagnostics: dict | None = None) -> dict:
     """Authorise the single copy and require the workstation agent's completion gate."""
     from google.adk.agents.run_config import RunConfig
     from google.adk.runners import InMemoryRunner
@@ -134,14 +188,21 @@ async def _worker(repo: Path, slug: str, base: str, head: str) -> dict:
 
     from git_agent.agent import HOSTED_COMPARISON, root_agent
     from src import git_tools
-    from src.acceptance_session import MAX_MODEL_CALLS, completed_review
     from src.security import filtered_text
 
     # This override is process-local. The agent and its tool still authorise the path.
     git_tools.CONFIG = repo.parent / "allowlist.json"
     git_tools.CONFIG.write_text(json.dumps([str(repo)]), encoding="utf-8")
     git_tools._authorise(str(repo))
-    evidence, refs = compare(slug, base, head)
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics["stage"] = "repository_comparison"
+    try:
+        evidence, refs = compare(slug, base, head)
+    except EvidenceFilterError:
+        diagnostics["stage"] = "evidence_filtering"
+        raise
+    diagnostics["stage"] = "adk_execution"
     # The worker process terminates after this one request.
     binding = HOSTED_COMPARISON.set((str(repo), evidence))
     try:
@@ -155,14 +216,26 @@ async def _worker(repo: Path, slug: str, base: str, head: str) -> dict:
             ):
                 pass
             session = await service.get_session(app_name="git_agent", user_id="review", session_id=session.id)
-            if session is None or not completed_review(session.model_dump(by_alias=True, mode="json", exclude_none=True)):
+            diagnostics["stage"] = "completion_verification"
+            document = session.model_dump(by_alias=True, mode="json", exclude_none=True) if session else {}
+            verified = completed_review(document)
+            metadata = review_metadata(document, verified=verified)
+            diagnostics["model_calls"] = metadata["model_calls"]
+            if not verified:
+                diagnostics["failure_reason"] = metadata["failure_reason"]
                 raise ValueError("Unverified recommendation.")
+            diagnostics["stage"] = "recommendation_filtering"
             parts = session.events[-1].content.parts
             report = "\n".join(part.text for part in parts if part.text and not part.thought)
             raw = report.encode()
-            if len(raw) > MAX_RESPONSE // 2 or filtered_text(raw)[0] is None:
+            if len(raw) > MAX_RESPONSE // 2:
+                diagnostics["failure_reason"] = "recommendation_too_large"
+                raise ValueError("Excessive recommendation.")
+            if filtered_text(raw)[0] is None:
+                diagnostics["failure_reason"] = "recommendation_filtered"
                 raise ValueError("Unsafe or excessive recommendation.")
-            return {"recommendation": report, **refs}
+            diagnostics["stage"] = "adk_execution"
+        return {"recommendation": report, **refs}
     finally:
         HOSTED_COMPARISON.reset(binding)
 
@@ -171,7 +244,14 @@ if __name__ == "__main__":
     if len(sys.argv) != 6 or sys.argv[1] != "--worker":
         sys.exit(2)
     logging.disable(logging.CRITICAL)
+    diagnostics = {"stage": "worker_setup", "failure_reason": "execution_error"}
     try:
-        print(json.dumps(asyncio.run(_worker(Path(sys.argv[2]), *sys.argv[3:]))))
+        result = asyncio.run(_worker(Path(sys.argv[2]), *sys.argv[3:], diagnostics=diagnostics))
+        diagnostics["stage"] = "worker_response"
+        output = json.dumps(result)
+        if len(output) > MAX_RESPONSE - 1:
+            raise ValueError("Excessive worker response.")
+        print(output)
     except Exception:
+        print(json.dumps(_worker_failure(diagnostics).fields))
         sys.exit(1)
