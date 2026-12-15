@@ -22,14 +22,162 @@ from .publication_remote import Destination, GitHub, destination_for, remote_con
 from .publication_pr import PullRequest, TestEvidence, execute_pr, make_pr_plan, read_test_evidence
 from .publication_repo import (
     MAX_CONTENT, MAX_HISTORY, MAX_HISTORY_BYTES, MAX_HISTORY_OBJECTS,
-    PublicationError, RepositoryState, changed_file, conversion_blocks, git_read, git_write, next_number,
-    oid, publication_risk, repository_state, show_path, validate_branch,
+    Finding, PublicationError, RepositoryState, changed_file, conversion_blocks, git_read, git_write, next_number,
+    oid, publication_risk, repository_state, reviewable_findings, show_path, validate_branch,
 )
 from .security import has_secret
 
 _DESCRIPTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,_/()-]{0,78}")
 _IDENTITY = re.compile(r"([^<>\r\n]+) <([^<>\r\n ]+)> \d+ [+-]\d{4}")
 _MAX_PLAN_FILES = 2048
+
+
+_JUSTIFICATIONS = {
+    "DETECTOR": "Detection logic, no embedded credential",
+    "FIXTURE": "Synthetic non-working example or test data",
+    "RUNTIME": "Runtime reference, no embedded credential",
+}
+
+
+@dataclass(frozen=True)
+class Resolution:
+    path: str
+    digest: str
+    finding: Finding
+    justification: str
+    finding_id: str
+    approval: str
+
+
+def _finding_id(state: RepositoryState, path: str, digest: str, finding: Finding) -> str:
+    scope = [str(state.repository), state.branch, state.digest, path, digest, asdict(finding)]
+    return sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+
+
+def _pending_findings(state: RepositoryState, path: str) -> tuple[Resolution, ...]:
+    digest, risk = changed_file(state, path)
+    if not sys.stdin.isatty() or not digest or not risk or risk[0] != "blocked":
+        raise PublicationError("Finding review requires a blocked file and an interactive terminal.")
+    return tuple(Resolution(path, digest, finding, "", _finding_id(state, path, digest, finding), "")
+                 for finding in reviewable_findings(state, path, digest))
+
+
+def _resolve(state: RepositoryState, path: str) -> tuple[Resolution, ...]:
+    """Collect local, single-use decisions without rendering repository content."""
+    items = _pending_findings(state, path)
+    print(f"Inspect {path} locally. SHA-256 {items[0].digest}. Never paste source or credentials.")
+    for code, reason in _JUSTIFICATIONS.items():
+        print(f"  {code} = {reason}")
+    decisions = []
+    for item in items:
+        finding, challenge = item.finding, item.finding_id
+        print(f"{finding.rule} at line {finding.line}, byte column {finding.column}. Finding ID {challenge}")
+        answer = input("Type RESOLVE <reason code> <finding ID> or press Enter to stop: ").split()
+        if (len(answer) != 3 or answer[0] != "RESOLVE" or answer[1] not in _JUSTIFICATIONS
+                or answer[2] != challenge):
+            raise PublicationError("Unresolved finding. Publication remains blocked.")
+        decisions.append(replace(item, justification=answer[1], approval=" ".join(answer)))
+        print(f"Operator resolved {challenge}: {_JUSTIFICATIONS[answer[1]]}", flush=True)
+    return tuple(decisions)
+
+
+def _batch_challenge(items: tuple[Resolution, ...]) -> str:
+    # Each finding ID already commits to the repository, state, path, bytes and location.
+    scope = [(item.finding_id, item.justification) for item in items]
+    return "RESOLVE BATCH " + sha256(json.dumps(scope).encode()).hexdigest()
+
+
+def _group_reasons(answer: str, count: int) -> dict[int, str]:
+    reasons: dict[int, str] = {}
+    for entry in answer.split():
+        match = re.fullmatch(r"([1-9][0-9]{0,5})(?:-([1-9][0-9]{0,5}))?=([A-Z]+)", entry)
+        if not match or match[3] not in _JUSTIFICATIONS:
+            raise PublicationError("Invalid finding group or reason code.")
+        first, last = int(match[1]), int(match[2] or match[1])
+        if last > count or (match[2] and last <= first):
+            raise PublicationError("Invalid finding group range.")
+        for number in range(first, last + 1):
+            if number in reasons:
+                raise PublicationError("Overlapping or duplicate group selections.")
+            reasons[number] = match[3]
+    if not reasons:
+        raise PublicationError("No findings approved.")
+    return reasons
+
+
+def _review_findings(state: RepositoryState, paths: list[str], blocked: set[str]) -> tuple[Resolution, ...]:
+    """Group the existing local findings without changing their individual identities."""
+    if not sys.stdin.isatty():
+        raise PublicationError("Finding review requires an interactive terminal.")
+    candidates: dict[str, tuple[Resolution, ...]] = {}
+    groups: dict[tuple[str, int], int] = {}
+    print("Inspect files locally. Never paste source or credentials. "
+          "Use group numbers for reasons and file numbers for staging.")
+    for number, path in enumerate(paths, 1):
+        if path not in blocked:
+            continue
+        try:
+            items = _pending_findings(state, path)
+        except PublicationError:
+            print(f"File {number} stays blocked and is unavailable for finding review.")
+            continue
+        candidates[path] = items
+        print(f"File {number}: {path}  SHA-256 {items[0].digest}")
+        lines: dict[int, list[str]] = {}
+        for item in sorted(items, key=lambda entry: entry.finding.column):
+            finding = item.finding
+            lines.setdefault(finding.line, []).append(
+                f"byte column {finding.column} {finding.rule} [{item.finding_id[:12]}]"
+            )
+        for line, details in sorted(lines.items()):
+            group = len(groups) + 1
+            groups[path, line] = group
+            print(f"  Group {group}  line {line}  " + " | ".join(details))
+    if not candidates:
+        return ()
+    for code, reason in _JUSTIFICATIONS.items():
+        print(f"  {code} = {reason}")
+    print("Select every group of each file you want to include. Other files stay blocked.")
+    answer = input("Enter group reasons (e.g. 1=DETECTOR 2-4=FIXTURE) or INDIVIDUAL: ")
+    if answer == "INDIVIDUAL":
+        selected = _read_selection(paths, review=True)
+        if len(set(selected)) != len(selected) or any(path not in candidates for path in selected):
+            raise PublicationError("Choose unique eligible blocked file numbers.")
+        return tuple(item for path in selected for item in _resolve(state, path))
+
+    reasons = _group_reasons(answer, len(groups))
+    decisions = []
+    for path, items in candidates.items():
+        selected_items = []
+        for item in items:
+            group = groups[path, item.finding.line]
+            if group in reasons:
+                selected_items.append(replace(item, justification=reasons[group]))
+        if selected_items and len(selected_items) != len(items):
+            raise PublicationError("Incomplete batch. Resolve every group in a selected file.")
+        decisions.extend(selected_items)
+    batch = tuple(decisions)
+    if len({item.finding_id for item in batch}) != len(batch):
+        raise PublicationError("Ambiguous finding identity.")
+    print(f"Selected {len(batch)} findings in {len(reasons)} groups.")
+    for path in candidates:
+        for code in _JUSTIFICATIONS:
+            numbers = [str(group) for (file, _), group in groups.items()
+                       if file == path and reasons.get(group) == code]
+            if numbers:
+                print(f"  {path}  {code}  groups {', '.join(numbers)}")
+    challenge = _batch_challenge(batch)
+    print(f"Type exactly: {challenge}", flush=True)
+    if input("Batch approval: ") != challenge or not sys.stdin.isatty():
+        raise PublicationError("Batch approval missing or incorrect.")
+    if repository_state(str(state.repository)) != state:
+        raise PublicationError("Repository changed during batch review. Start a fresh plan.")
+    approved = tuple(replace(item, approval=challenge) for item in batch)
+    _screen_selection(state, tuple(dict.fromkeys(item.path for item in approved)), approved)
+    print(f"Operator approved {challenge}")
+    for item in approved:
+        print(f"  Group {groups[item.path, item.finding.line]} {item.finding_id} {item.justification}")
+    return approved
 
 
 @dataclass(frozen=True)
@@ -46,6 +194,7 @@ class Plan:
     base: str = "main"
     bootstrap: bool = False
     request_pr: bool = False
+    resolutions: tuple[Resolution, ...] = ()
 
     @property
     def challenge(self) -> str:
@@ -196,10 +345,40 @@ def _recovery(repo: Path, *options: str) -> None:
     print("Recovery command: " + shlex.join(("bash", "scripts/publish.sh", str(repo), *options)), flush=True)
 
 
+def _screen_selection(
+    state: RepositoryState, selected: tuple[str, ...], resolutions: tuple[Resolution, ...],
+) -> tuple[tuple[tuple[str, str | None], ...], set[str], tuple[Resolution, ...]]:
+    """Require an exact match for every resolution at planning and before any write."""
+    files = []
+    reviews = set()
+    verified = []
+    if any(item.justification not in _JUSTIFICATIONS or item.finding_id !=
+           _finding_id(state, item.path, item.digest, item.finding) for item in resolutions):
+        raise PublicationError("Invalid or stale finding resolution.")
+    if any(item.approval != f"RESOLVE {item.justification} {item.finding_id}" for item in resolutions):
+        challenge = _batch_challenge(resolutions)
+        if any(item.approval != challenge for item in resolutions):
+            raise PublicationError("Missing or modified batch approval.")
+    for number, path in enumerate(sorted(selected), 1):
+        digest, risk = changed_file(state, path)
+        if risk and risk[0] == "blocked":
+            decisions = tuple(item for item in resolutions if item.path == path and item.digest == digest)
+            if (not digest or not decisions or tuple(item.finding for item in decisions)
+                    != reviewable_findings(state, path, digest)):
+                raise PublicationError(f"Selected path {show_path(path, number)} is blocked: {risk[1]}.")
+            verified.extend(decisions)
+        if risk:
+            reviews.add(path)
+        files.append((path, digest))
+    if len(verified) != len(resolutions):
+        raise PublicationError("Unused or stale finding resolution. Start a fresh plan.")
+    return tuple(files), reviews, tuple(verified)
+
+
 def make_plan(
     state: RepositoryState, destination: Destination, selected: tuple[str, ...],
     description: str | None, *, push_only: bool = False, base: str = "main", bootstrap: bool = False,
-    request_pr: bool = False,
+    request_pr: bool = False, resolutions: tuple[Resolution, ...] = (),
 ) -> Plan:
     """Build a plan, screening all selected paths and every outgoing commit."""
     _publication_policy(state, destination, base, bootstrap)
@@ -213,15 +392,7 @@ def make_plan(
         raise PublicationError("Selection exceeds the publication path limit.")
     if not push_only and state.staged - set(selected):
         raise PublicationError("The index contains unrelated staged changes. Resolve them separately.")
-    files = []
-    reviews = set()
-    for number, path in enumerate(sorted(selected), 1):
-        digest, risk = changed_file(state, path)
-        if risk and risk[0] == "blocked":
-            raise PublicationError(f"Selected path {show_path(path, number)} is blocked: {risk[1]}.")
-        if risk:
-            reviews.add(path)
-        files.append((path, digest))
+    files, reviews, verified = _screen_selection(state, selected, resolutions)
     message = None
     identity = ()
     if selected:
@@ -231,7 +402,7 @@ def make_plan(
         identity = _identity(state.repository)
     outgoing, history_reviews = _outgoing(state, destination)
     reviews.update(history_reviews)
-    return Plan(state, destination, tuple(files), outgoing, tuple(sorted(reviews)), message, identity, base, bootstrap, request_pr)
+    return Plan(state, destination, files, outgoing, tuple(sorted(reviews)), message, identity, base, bootstrap, request_pr, verified)
 
 
 def _stage_paths(repo: Path, plan: Plan) -> None:
@@ -353,6 +524,9 @@ def execute(
     _remote_unchanged(client, state, destination, plan.base)
     if repository_state(str(repo)) != state:
         raise PublicationError("Local repository changed. Obtain fresh approval.")
+    files, reviews, verified = _screen_selection(state, tuple(path for path, _ in plan.files), plan.resolutions)
+    if files != plan.files or verified != plan.resolutions or not reviews.issubset(plan.reviews):
+        raise PublicationError("Publication findings changed. Obtain fresh approval.")
     if not plan.message and state.head == destination.tip and not destination.configure:
         assert state.head is not None
         _verified_upstream(repo, destination, state.branch, state.head)
@@ -470,9 +644,11 @@ def _inventory(state: RepositoryState) -> tuple[list[str], set[str]]:
     return paths, blocked
 
 
-def _read_selection(paths: list[str]) -> tuple[str, ...]:
+def _read_selection(paths: list[str], *, review: bool = False) -> tuple[str, ...]:
     """Resolve operator-entered numbers to exact local filenames."""
-    value = input("Enter the numbers of the reviewed files to stage (comma separated): ").strip()
+    prompt = ("Enter blocked file numbers for local finding review (comma separated): " if review else
+              "Enter the numbers of the reviewed files to stage (comma separated): ")
+    value = input(prompt).strip()
     if not value:
         return ()
     parts = value.split(",")
@@ -504,6 +680,12 @@ def _report_plan(plan: Plan) -> None:
         number = numbers[path]
         print(f"  {number}: {show_path(path, number)}")
     print("Existing outgoing commits: " + (", ".join(plan.outgoing) or "none"))
+    if plan.resolutions and plan.resolutions[0].approval.startswith("RESOLVE BATCH "):
+        print(f"Resolved locally: {len(plan.resolutions)} findings. {plan.resolutions[0].approval}")
+    else:
+        for item in plan.resolutions:
+            print(f"Resolved locally: {item.path} {item.finding.line}:{item.finding.column} "
+                  f"{item.finding.rule} ({_JUSTIFICATIONS[item.justification]})")
     if plan.reviews:
         print("Manually review these restricted items in the repository or commit history:")
         for number, path in enumerate(plan.reviews, 1):
@@ -665,8 +847,11 @@ def main() -> int:
     parser.add_argument("--base", default="main", help="Protected base and PR target (default: main)")
     parser.add_argument("--bootstrap-main", action="store_true", help="Allow explicitly approved initial main publication")
     parser.add_argument("--test-evidence", type=Path, help="Commit-bound operator evidence for PR-only or push-only with PR")
+    parser.add_argument("--review-findings", action="store_true", help="Review false positives locally in a batch or individually")
     parser.add_argument("--report-dir", type=Path)
     args = parser.parse_args()
+    if args.review_findings and (args.offline or args.push_only or args.pr_only):
+        parser.error("--review-findings requires a new commit plan.")
     if (args.pr and (args.offline or args.pr_only)
             or args.bootstrap_main and (args.pr or args.pr_only or args.offline)):
         parser.error("Incompatible publication options.")
@@ -727,7 +912,11 @@ def main() -> int:
             raise PublicationError("The approved remote PR base is missing. Choose an existing base.")
         outgoing, _ = _outgoing(state, destination)
         commit_candidates = bool(paths and not args.push_only)
+        resolutions: tuple[Resolution, ...] = ()
         if commit_candidates:
+            if args.review_findings:
+                resolutions = _review_findings(state, paths, blocked)
+                blocked.difference_update(item.path for item in resolutions)
             converted = conversion_blocks(state, [path for path in paths if path not in blocked])
             for number, path in enumerate(paths, 1):
                 if path in converted:
@@ -768,7 +957,7 @@ def main() -> int:
         description = input("Enter the reviewed commit description without numbering: ").strip() if selection else None
         plan = make_plan(state, destination, selection, description,
                          push_only=args.push_only or (not selection and bool(state.head)),
-                         base=args.base, bootstrap=args.bootstrap_main, request_pr=args.pr)
+                         base=args.base, bootstrap=args.bootstrap_main, request_pr=args.pr, resolutions=resolutions)
         _remote_unchanged(client, state, destination, args.base)
         if args.pr and not plan.message and state.head != destination.tip and state.head:
             _require_pr_changes(state.repository, destination.base_tip, state.head)

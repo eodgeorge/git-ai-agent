@@ -148,7 +148,7 @@ def _description(repo: Path, head: str, base: str, purpose: str, test_evidence: 
     for status, raw_path in zip(fields[::2], fields[1::2]):
         path = os.fsdecode(raw_path)
         if (status not in labels or not re.fullmatch(r"[A-Za-z0-9_./-]{1,160}", path)
-                or has_secret(path) or path_finding(path) or len(entries) >= 12):
+                or has_secret(path, file_path=True) or path_finding(path) or len(entries) >= 12):
             omitted += 1
             continue
         entries.append(f"- {labels[status]} `{path}`")

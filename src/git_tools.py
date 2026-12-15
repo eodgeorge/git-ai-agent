@@ -439,7 +439,7 @@ def _inspect_change(
             ):
                 findings.append(f"{source}: Symlink or submodule diff withheld")
                 continue
-            excerpt, reason = filtered_text(data)
+            excerpt, reason = filtered_text(data, path=path, diff=source != "untracked")
             if reason:
                 findings.append(f"{source}: {reason}")
             elif excerpt and not filename_withheld:

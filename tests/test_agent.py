@@ -274,6 +274,40 @@ class AgentTests(IsolatedAsyncioTestCase):
         self.assertEqual(response.content.parts[0].text, "The report did not complete after inspection.")
         self.assertEqual(context.state, {})
 
+    async def test_local_resolution_never_enters_publication_model_requests(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from src.publication import _resolve
+        from src.publication_repo import repository_state
+
+        field = "password"
+        marker = "synthetic-private-marker"
+        (self.repo / "sample.txt").write_text(f"{field}={marker}\n")
+        out = StringIO()
+        with (patch("sys.stdin.isatty", return_value=True), redirect_stdout(out),
+              patch("builtins.input", side_effect=lambda _: "RESOLVE FIXTURE " +
+                    out.getvalue().split("Finding ID ")[-1].splitlines()[0])):
+            decision, = _resolve(repository_state(str(self.repo)), "sample.txt")
+        requests = []
+
+        async def mock_model(_model, request, stream=False):
+            requests.append([part.model_dump_json() for part in request.contents])
+            part = (types.Part.from_function_call(name="inspect_repository", args={})
+                    if len(requests) == 1 else types.Part(text="Review the files locally."))
+            yield LlmResponse(content=types.Content(role="model", parts=[part]),
+                              finish_reason=types.FinishReason.STOP)
+
+        with patch.object(Gemini, "generate_content_async", mock_model):
+            events = await self.ask(self.repo, publication=True)
+        self.assertTrue(events[-1].actions.state_delta[COMPLETION_KEY])
+        self.assertEqual(len(requests), 2)
+        payload = json.dumps(requests)
+        self.assertIn("sample.txt", payload)
+        self.assertIn("Synthetic lab finding", payload)
+        for withheld in (marker, decision.digest, decision.finding_id, decision.justification):
+            self.assertNotIn(withheld, payload)
+
     async def test_uninitialised_publication_review_is_read_only(self) -> None:
         project = self.base / "uninitialised"
         project.mkdir()
