@@ -1,22 +1,27 @@
 """Serve isolated, read-only ADK reviews of allowlisted public GitHub repositories."""
 
 import asyncio
+from http.client import HTTPException as HTTPProtocolError
 import json
 import logging
 import os
 from pathlib import Path
 import re
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
+from urllib.error import HTTPError, URLError
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from src.acceptance_session import FAILURES, MAX_MODEL_CALLS, TOKEN_FIELDS, completed_review, review_metadata
-from src.github_review import EvidenceFilterError, compare, valid_repository
+from src.github_review import DownloadDeadline, DownloadLimit, EvidenceFilterError, compare, valid_repository
+from src.git_tools import InspectionError
 from src.publication_repo import PublicationError, validate_branch
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -61,6 +66,34 @@ class ReviewFailure(ValueError):
         self.fields = {"stage": stage, "failure_reason": reason, **fields}
 
 
+_COMPARISON_REASONS = {
+    "github_rate_limit", "github_http_error", "request_timeout", "dns_error", "tls_error",
+    "network_error", "download_deadline", "download_limit", "invalid_json", "validation_failed",
+}
+
+
+def _comparison_reason(error: Exception) -> str:
+    """Classify failures without logging URLs, header values or exception text."""
+    if isinstance(error, HTTPError):
+        if error.code == 429 or (error.code == 403 and error.headers
+                                 and error.headers.get("X-RateLimit-Remaining") == "0"):
+            return "github_rate_limit"
+        return "github_http_error"
+    if isinstance(error, URLError):
+        if not isinstance(error.reason, OSError):
+            return "network_error"
+        error = error.reason
+    for kind, reason in (
+        (TimeoutError, "request_timeout"), (socket.gaierror, "dns_error"), (ssl.SSLError, "tls_error"),
+        ((OSError, HTTPProtocolError), "network_error"), (DownloadDeadline, "download_deadline"),
+        (DownloadLimit, "download_limit"), ((json.JSONDecodeError, UnicodeDecodeError), "invalid_json"),
+        ((ValueError, KeyError, TypeError, InspectionError, PublicationError), "validation_failed"),
+    ):
+        if isinstance(error, kind):
+            return reason
+    return "execution_error"
+
+
 def _worker_failure(data: dict) -> ReviewFailure:
     """Rebuild the log from fixed vocabulary and bounded integers only."""
     stage = data.get("stage")
@@ -68,6 +101,17 @@ def _worker_failure(data: dict) -> ReviewFailure:
     if stage not in ("worker_setup", "repository_comparison", "evidence_filtering", "adk_execution",
                      "completion_verification", "recommendation_filtering", "worker_response"):
         return ReviewFailure("worker_response")
+    if stage == "repository_comparison":
+        fields = {}
+        operation = data.get("operation")
+        if operation in ("repository", "base_branch", "head_branch", "merge_base", "merge_tree", "head_tree", "blob"):
+            fields["operation"] = operation
+        status = data.get("github_status")
+        if type(status) is int and 300 <= status <= 599:
+            fields["github_status"] = status
+        if not isinstance(reason, str) or reason not in _COMPARISON_REASONS:
+            reason = "execution_error"
+        return ReviewFailure(stage, reason, **fields)
     if not isinstance(reason, str) or (reason not in FAILURES and reason not in (
         "recommendation_filtered", "recommendation_too_large",
     )):
@@ -198,9 +242,14 @@ async def _worker(repo: Path, slug: str, base: str, head: str, diagnostics: dict
         diagnostics = {}
     diagnostics["stage"] = "repository_comparison"
     try:
-        evidence, refs = compare(slug, base, head)
+        evidence, refs = compare(slug, base, head, progress=diagnostics)
     except EvidenceFilterError:
         diagnostics["stage"] = "evidence_filtering"
+        raise
+    except Exception as error:
+        diagnostics["failure_reason"] = _comparison_reason(error)
+        if isinstance(error, HTTPError):
+            diagnostics["github_status"] = error.code
         raise
     # Snapshot before handing evidence to ADK. Never derive exceptions from model text.
     paths = {change["path"] for change in evidence.get("changes", [])}

@@ -558,6 +558,40 @@ class GitHubEvidenceTests(TestCase):
             with self.assertRaisesRegex(ValueError, "contents did not match"):
                 client.excerpt(("100644", "a" * 40, 1))
 
+    def test_comparison_operation_and_budget_diagnostics(self) -> None:
+        from src import github_review
+
+        for operation in ("repository", "base_branch", "head_branch", "merge_base", "merge_tree", "head_tree", "blob"):
+            progress = {}
+            with self.subTest(operation=operation), patch.object(github_review, "PublicGitHub") as client:
+                api = client.return_value
+                failure = ValueError("PRIVATE")
+                api.verify_repository.side_effect = failure if operation == "repository" else None
+                api.resolve.side_effect = [
+                    failure if operation == "base_branch" else ("a", "before"),
+                    failure if operation == "head_branch" else ("b", "after"),
+                ]
+                api.merge_base.side_effect = failure if operation == "merge_base" else None
+                api.merge_base.return_value = ("a", "before")
+                api.tree.side_effect = [
+                    failure if operation == "merge_tree" else {},
+                    failure if operation == "head_tree" else {"app.py": ("100644", "c", 1)},
+                ]
+                api.excerpt.side_effect = failure
+                with self.assertRaises(ValueError):
+                    compare("owner/project", "main", HEAD, progress=progress)
+                self.assertEqual(progress, {"operation": operation})
+        for field, expected in (("deadline", "download_deadline"), ("remaining", "download_limit")):
+            client = PublicGitHub("owner/project")
+            setattr(client, field, 0)
+            with self.assertRaises(ValueError) as caught:
+                client.verify_repository()
+            self.assertEqual(cloud_review._comparison_reason(caught.exception), expected)
+        self.assertEqual(cloud_review._worker_failure({
+            "stage": "repository_comparison", "operation": "PRIVATE", "github_status": 999,
+            "failure_reason": "PRIVATE",
+        }).fields, {"stage": "repository_comparison", "failure_reason": "execution_error"})
+
     def test_download_is_bounded_and_anonymous(self) -> None:
         client = PublicGitHub("owner/project")
         client.remaining = 6
@@ -650,10 +684,43 @@ class WorkerTests(IsolatedAsyncioTestCase):
             self.assertEqual(list(repo.iterdir()), [])
             git.assert_not_called()
 
+    async def test_github_failures_stop_before_adk_and_survive_log_validation(self) -> None:
+        import socket
+        import ssl
+        from urllib.error import URLError
+        from src import git_tools
+
+        for error, reason in (
+            (HTTPError("PRIVATE", 403, "PRIVATE", {"X-RateLimit-Remaining": "0"}, None), "github_rate_limit"),
+            (HTTPError("PRIVATE", 403, "PRIVATE", {}, None), "github_http_error"),
+            (HTTPError("PRIVATE", 429, "PRIVATE", {}, None), "github_rate_limit"),
+            (HTTPError("PRIVATE", 503, "PRIVATE", {}, None), "github_http_error"),
+            (URLError(socket.gaierror("PRIVATE")), "dns_error"),
+            (URLError(ssl.SSLError("PRIVATE")), "tls_error"),
+            (URLError(TimeoutError("PRIVATE")), "request_timeout"),
+            (ConnectionResetError("PRIVATE"), "network_error"),
+            (json.JSONDecodeError("PRIVATE", "PRIVATE", 0), "invalid_json"),
+            (RuntimeError("PRIVATE"), "execution_error"),
+        ):
+            with (self.subTest(reason=reason), TemporaryDirectory() as directory,
+                  patch.object(git_tools, "CONFIG"), patch.object(PublicGitHub, "_get", side_effect=error),
+                  patch("google.adk.runners.InMemoryRunner") as runner):
+                repo = Path(directory) / "repository"
+                repo.mkdir()
+                diagnostics = {}
+                with self.assertRaises(type(error)):
+                    await cloud_review._worker(repo, "owner/project", "main", HEAD, diagnostics)
+                runner.assert_not_called()
+                expected = {"stage": "repository_comparison", "operation": "repository", "failure_reason": reason}
+                if isinstance(error, HTTPError):
+                    expected["github_status"] = error.code
+                fields = cloud_review._worker_failure(diagnostics).fields
+                self.assertEqual(cloud_review._worker_failure(json.loads(json.dumps(fields))).fields, expected)
+
     async def test_pre_inference_failures(self) -> None:
         from src import git_tools, github_review
 
-        def screen(*args):
+        def screen(*args, **kwargs):
             return github_review._filter_evidence(b"PRIVATE")
 
         for effect, expected in ((ValueError("PRIVATE"), "repository_comparison"),
@@ -667,7 +734,9 @@ class WorkerTests(IsolatedAsyncioTestCase):
                 repo.mkdir()
                 with self.assertRaises((ValueError, RuntimeError)):
                     await cloud_review._worker(repo, "owner/project", "main", HEAD, diagnostics)
-                self.assertEqual(diagnostics, {"stage": expected})
+                self.assertEqual(diagnostics["stage"], expected)
+                if expected == "repository_comparison":
+                    self.assertEqual(diagnostics["failure_reason"], "validation_failed")
 
     async def test_mocked_model_failure_diagnostics(self) -> None:
         from google.adk.models import LlmResponse

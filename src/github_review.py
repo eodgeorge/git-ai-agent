@@ -25,6 +25,14 @@ DEFAULT_EXCERPT_CHARS = 2048
 MAX_EXCERPT_CHARS = min(8192, MAX_EVIDENCE_BYTES)
 
 
+class DownloadDeadline(ValueError):
+    """The shared GitHub time budget expired."""
+
+
+class DownloadLimit(ValueError):
+    """An individual or aggregate byte cap was reached."""
+
+
 class EvidenceFilterError(ValueError):
     """Local evidence screening failed, as distinct from normal withholding."""
 
@@ -84,8 +92,10 @@ class PublicGitHub:
 
     def _get(self, endpoint: str, limit: int) -> dict:
         timeout = min(4, self.deadline - monotonic())
-        if timeout <= 0 or self.remaining <= 0:
-            raise ValueError("GitHub review download limit reached.")
+        if timeout <= 0:
+            raise DownloadDeadline("GitHub review download deadline reached.")
+        if self.remaining <= 0:
+            raise DownloadLimit("GitHub review download limit reached.")
         request = Request(f"https://api.github.com/repos/{self.repository}{endpoint}", headers={
             "Accept": "application/vnd.github+json", "User-Agent": "ai-proj-git-ai-agent",
         })
@@ -94,13 +104,13 @@ class PublicGitHub:
         with self.opener.open(request, timeout=timeout) as response:
             while True:
                 if monotonic() >= self.deadline:
-                    raise ValueError("GitHub review download deadline reached.")
+                    raise DownloadDeadline("GitHub review download deadline reached.")
                 block = response.read1(min(16_384, cap + 1 - len(data)))
                 if not block:
                     break
                 data.extend(block)
                 if len(data) > cap:
-                    raise ValueError("GitHub review download limit reached.")
+                    raise DownloadLimit("GitHub review download limit reached.")
         self.remaining -= len(data)
         payload = json.loads(data)
         if not isinstance(payload, dict):
@@ -239,17 +249,28 @@ def _serialized_bytes(payload: dict) -> int:
     return len(json.dumps(payload).encode("utf-8"))
 
 
-def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]]:
+def compare(repository: str, base: str, head: str, *, progress: dict | None = None) -> tuple[dict, dict[str, str]]:
     """Report the committed changes from the verified merge-base to the pinned head."""
+    def read(operation, method, *args, **kwargs):
+        # Retain the failed operation only. Never retain arguments or responses.
+        if progress is not None:
+            progress["operation"] = operation
+        result = method(*args, **kwargs)
+        if progress is not None:
+            progress.pop("operation")
+        return result
+
     client = PublicGitHub(repository)
-    client.verify_repository()
-    base_sha, base_tree = client.resolve(base)
-    head_sha, head_tree = client.resolve(head)
-    merge_sha, merge_tree = client.merge_base(base_sha, head_sha)
+    read("repository", client.verify_repository)
+    base_sha, base_tree = read("base_branch", client.resolve, base)
+    head_sha, head_tree = read("head_branch", client.resolve, head)
+    merge_sha, merge_tree = read("merge_base", client.merge_base, base_sha, head_sha)
     for commit, tree in ((base_sha, base_tree), (head_sha, head_tree)):
         if merge_sha == commit and merge_tree != tree:
             raise ValueError("GitHub returned inconsistent merge-base tree metadata.")
-    before, after = ({}, {}) if merge_tree == head_tree else (client.tree(merge_tree), client.tree(head_tree))
+    before, after = ({}, {}) if merge_tree == head_tree else (
+        read("merge_tree", client.tree, merge_tree), read("head_tree", client.tree, head_tree),
+    )
     changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
     file_limit, char_limit = _review_limits()
     ordered = sorted(changed, key=lambda path: _selection_priority(path, before, after))
@@ -316,21 +337,21 @@ def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]
         if finding or label != path:
             item["findings"] = [finding or "Filename withheld by local filtering"]
         elif status == "added":
-            excerpt, reason = client.excerpt(after[path], path=path)
+            excerpt, reason = read("blob", client.excerpt, after[path], path=path)
             if reason:
                 item["findings"] = [reason]
             elif excerpt:
                 bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
                 item["evidence"] = {"head": bounded}
         elif status == "removed":
-            excerpt, reason = client.excerpt(before[path], path=path)
+            excerpt, reason = read("blob", client.excerpt, before[path], path=path)
             if reason:
                 item["findings"] = [reason]
             elif excerpt:
                 bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
                 item["evidence"] = {"merge_base": bounded}
         elif before[path][1] == after[path][1]:
-            excerpt, reason = client.excerpt(after[path], path=path)
+            excerpt, reason = read("blob", client.excerpt, after[path], path=path)
             mode_note = f"File mode changed ({before[path][0]} to {after[path][0]})"
             if reason:
                 item["findings"] = [reason, mode_note]
@@ -340,11 +361,11 @@ def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]
                     bounded, item_truncated = _bounded_excerpt(excerpt, char_limit)
                     item["evidence"] = {"head": bounded}
         else:
-            before_text, before_reason = client.excerpt(before[path], path=path)
+            before_text, before_reason = read("blob", client.excerpt, before[path], path=path)
             if before_reason:
                 item["findings"] = [before_reason]
             else:
-                after_text, after_reason = client.excerpt(after[path], path=path)
+                after_text, after_reason = read("blob", client.excerpt, after[path], path=path)
                 if after_reason:
                     item["findings"] = [after_reason]
                 else:
