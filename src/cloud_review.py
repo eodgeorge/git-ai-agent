@@ -188,7 +188,7 @@ async def _worker(repo: Path, slug: str, base: str, head: str, diagnostics: dict
 
     from git_agent.agent import HOSTED_COMPARISON, root_agent
     from src import git_tools
-    from src.security import filtered_text
+    from src.security import safe_recommendation
 
     # This override is process-local. The agent and its tool still authorise the path.
     git_tools.CONFIG = repo.parent / "allowlist.json"
@@ -202,6 +202,9 @@ async def _worker(repo: Path, slug: str, base: str, head: str, diagnostics: dict
     except EvidenceFilterError:
         diagnostics["stage"] = "evidence_filtering"
         raise
+    # Snapshot before handing evidence to ADK. Never derive exceptions from model text.
+    paths = {change["path"] for change in evidence.get("changes", [])}
+    commits = {refs[key] for key in ("base_sha", "merge_base_sha", "head_sha") if key in refs}
     diagnostics["stage"] = "adk_execution"
     # The worker process terminates after this one request.
     binding = HOSTED_COMPARISON.set((str(repo), evidence))
@@ -231,7 +234,7 @@ async def _worker(repo: Path, slug: str, base: str, head: str, diagnostics: dict
             if len(raw) > MAX_RESPONSE // 2:
                 diagnostics["failure_reason"] = "recommendation_too_large"
                 raise ValueError("Excessive recommendation.")
-            if filtered_text(raw)[0] is None:
+            if not safe_recommendation(report, paths=paths, commits=commits):
                 diagnostics["failure_reason"] = "recommendation_filtered"
                 raise ValueError("Unsafe or excessive recommendation.")
             diagnostics["stage"] = "adk_execution"

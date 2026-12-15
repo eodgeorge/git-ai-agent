@@ -19,6 +19,8 @@ from src import cloud_review
 from src.github_review import PublicGitHub, compare
 from src.publication_repo import PublicationError
 
+REVIEW_PATH = "apps/production/kubernetes/v1/deployment.yaml"
+PINNED_SHA = "0123456789abcdef" * 2 + "01234567"
 HEAD = "ai-proj/feature"
 TARGETS = json.dumps({"fixture": {"repository": "owner/project", "base": "main"}})
 ROUTE = "/review/fixture"
@@ -568,6 +570,44 @@ class GitHubEvidenceTests(TestCase):
         self.assertIsNone(request.get_header("Authorization"))
 
 
+class RecommendationTests(TestCase):
+    def test_review_references_and_discussion(self) -> None:
+        from src.security import filtered_text, safe_recommendation
+
+        for reference in (REVIEW_PATH, PINNED_SHA):
+            self.assertIsNone(filtered_text(reference.encode())[0])
+            for report in (f"Review {reference}.", f"Check `{reference}` before rollout."):
+                self.assertTrue(safe_recommendation(report, paths={REVIEW_PATH}, commits={PINNED_SHA}))
+                self.assertFalse(safe_recommendation(report, paths=set(), commits=set()))
+        self.assertTrue(safe_recommendation(
+            "Verify authentication through WIF. Avoid logging credentials or the Authorization header. "
+            "Check `serviceAccountName`, `secretKeyRef` and `automountServiceAccountToken`.",
+            paths=set(), commits=set(),
+        ))
+
+    def test_references_never_hide_other_findings(self) -> None:
+        from src.security import safe_recommendation
+
+        disguised = "q9mfx839w47r/z28ldk518efn.py"
+        for unsafe in (
+            "ghp_" + "a" * 25, "AKIA" + "A" * 16, "password: short", "api_key=abc",
+            f"`token`: `{PINNED_SHA}`", f"**Bearer** `{PINNED_SHA}`",
+            f"token={PINNED_SHA}", f"Authorization: Bearer {PINNED_SHA}", f"Basic {REVIEW_PATH}",
+            f"Bearer\n+{PINNED_SHA}", f"https://user:{PINNED_SHA}@example.invalid",
+            "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5, "kind: Secret", "unsafe\x00",
+            "AB7C_XYZWKLPQ_MNOPQRS_VZTR", PINNED_SHA[:-1], PINNED_SHA + "a", "x" + PINNED_SHA,
+            REVIEW_PATH + ".bak", REVIEW_PATH + "/extra", "other/" + REVIEW_PATH, disguised,
+            f"commit {PINNED_SHA[::-1]}", f"```yaml\ntoken: {REVIEW_PATH}\n```",
+            "apps/production/kubernetes/v1/secret.yaml", "sk-" + "y" * 24 + "/settings.yaml",
+        ):
+            report = f"Review `{REVIEW_PATH}` at commit {PINNED_SHA}.\n{unsafe}"
+            with self.subTest(case=unsafe[:4]):
+                self.assertFalse(safe_recommendation(
+                    report, paths={REVIEW_PATH, disguised, "apps/production/kubernetes/v1/secret.yaml"},
+                    commits={PINNED_SHA, disguised},
+                ))
+
+
 class WorkerTests(IsolatedAsyncioTestCase):
     """Exercise the ADK completion gate without invoking Git or a model service."""
 
@@ -583,9 +623,10 @@ class WorkerTests(IsolatedAsyncioTestCase):
             repo.mkdir()
             requests = []
             refs = {"base": "main", "head": HEAD, "base_sha": "a" * 40,
-                    "merge_base_sha": "c" * 40, "head_sha": "b" * 40}
+                    "merge_base_sha": "c" * 40, "head_sha": PINNED_SHA}
+            report = f"Check authentication and `serviceAccountName` in `{REVIEW_PATH}` at commit {PINNED_SHA}."
             evidence = {"success": True, "branch": HEAD, "comparison": refs,
-                        "changes": [{"path": "deployment/settings.yaml",
+                        "changes": [{"path": REVIEW_PATH,
                                      "evidence": {"head": "resources:\n  limits:\n    memory: 512Mi\n"}}]}
 
             async def generate(_model, request, stream=False):
@@ -593,7 +634,7 @@ class WorkerTests(IsolatedAsyncioTestCase):
                 if len(requests) == 1:
                     part = types.Part.from_function_call(name="inspect_repository", args={})
                 else:
-                    part = types.Part(text="Review the workload resource settings.")
+                    part = types.Part(text=report)
                 yield LlmResponse(content=types.Content(role="model", parts=[part]),
                                   finish_reason=types.FinishReason.STOP)
 
@@ -601,7 +642,7 @@ class WorkerTests(IsolatedAsyncioTestCase):
                   patch.object(cloud_review, "compare", return_value=(evidence, refs)),
                   patch.object(Gemini, "generate_content_async", generate)):
                 result = await cloud_review._worker(repo, "owner/project", "main", HEAD)
-            self.assertEqual(result, {"recommendation": "Review the workload resource settings.", **refs})
+            self.assertEqual(result, {"recommendation": report, **refs})
             self.assertEqual(len(requests), 2)
             self.assertIn("Check resource quantities, units, and case-sensitive\nsuffixes.",
                           requests[1].config.system_instruction)
@@ -635,8 +676,9 @@ class WorkerTests(IsolatedAsyncioTestCase):
         from src import git_tools
 
         for report, finish, reason in (
-            ("Check apps/production/kubernetes/v1/deployment.yaml", "STOP", "recommendation_filtered"),
+            ("Check apps/production/kubernetes/v2/deployment.yaml", "STOP", "recommendation_filtered"),
             ("Review commit " + "0123456789abcdef" * 2, "STOP", "recommendation_filtered"),
+            (f"Check {REVIEW_PATH} at {PINNED_SHA}. token=unsafe", "STOP", "recommendation_filtered"),
             ("x" * 32769, "STOP", "recommendation_too_large"),
             ("PRIVATE", "MAX_TOKENS", "output_limit"),
             ("PRIVATE", "SAFETY", "invalid_finish_reason"),
@@ -662,7 +704,9 @@ class WorkerTests(IsolatedAsyncioTestCase):
 
             with (self.subTest(reason=reason), TemporaryDirectory() as directory,
                   patch.object(git_tools, "CONFIG"),
-                  patch.object(cloud_review, "compare", return_value=({"success": True}, {})),
+                  patch.object(cloud_review, "compare", return_value=(
+                      {"success": True, "changes": [{"path": REVIEW_PATH}]}, {"head_sha": PINNED_SHA},
+                  )),
                   patch.object(Gemini, "generate_content_async", generate)):
                 repo = Path(directory) / "repository"
                 repo.mkdir()

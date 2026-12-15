@@ -264,3 +264,35 @@ def filtered_text(
         ):
             return None, "Possible secret detected. Entire excerpt withheld"
     return value, None
+
+
+def safe_recommendation(text: str, *, paths: set[str], commits: set[str]) -> bool:
+    """Screen hosted output using only pinned comparison metadata for opaque matches."""
+    if any(not char.isprintable() and char not in "\n\r\t" for char in text):
+        return False
+    references = {sha for sha in commits if re.fullmatch(r"[0-9a-f]{40}", sha)}
+    references.update(
+        path for path in paths
+        if "/" in path and safe_label(path, 1) == path and not path_finding(path)
+        and re.fullmatch(r"[a-z0-9_/-]+\.[a-z]{1,8}", path)
+        and _ordinary_path(path.rsplit(".", 1)[0])
+    )
+    # Require a whole reference, never a substring of another value. Only the
+    # opaque heuristic sees this view. Signatures and bindings see original text.
+    opaque = re.sub(
+        r"(?<![^\s`(\[])[a-z0-9_/-]+(?:\.[a-z]{1,8})?(?=[`),;\]]|[.:]?(?:\s|$))",
+        lambda match: " " if match[0] in references else match[0],
+        text,
+    )
+    for original, scan in (
+        (text, opaque),
+        (re.sub(r"(?m)^[+ -]", "", text), re.sub(r"(?m)^[+ -]", "", opaque)),
+    ):
+        if _signature(original, opaque=scan) or _BINDING.search(original):
+            return False
+        # Markdown formatting must not turn an assignment or header into a reference.
+        if original != scan:
+            plain = original.replace("`", "").replace("*", "")
+            if _SECRET.search(plain) or _BINDING.search(plain):
+                return False
+    return True
