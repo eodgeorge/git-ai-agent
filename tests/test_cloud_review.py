@@ -90,6 +90,56 @@ class CloudReviewTests(TestCase):
             self.assertEqual(self.client.post(ROUTE, params=QUERY).status_code, 429)
             worker.assert_not_called()
 
+    def test_completion_categories_survive_worker_transport(self) -> None:
+        from src.acceptance_session import FAILURES, METADATA_KEY, review_metadata
+
+        for reason in FAILURES:
+            with self.subTest(reason=reason):
+                snapshot = {"failure": reason, "calls": [], "untrusted": "PRIVATE"}
+                session = {"events": [{"invocationId": "fixture", "author": "git_agent",
+                                       "actions": {"stateDelta": {METADATA_KEY: snapshot}}}]}
+                metadata = review_metadata(session, verified=False)
+                fields = cloud_review._worker_failure({"stage": "completion_verification", **metadata}).fields
+                self.assertEqual(fields, {"stage": "completion_verification", "failure_reason": reason,
+                                          "model_call_count": 0, "model_calls": []})
+
+    def test_worker_failures_emit_only_bounded_fields(self) -> None:
+        failure = {"stage": "completion_verification", "failure_reason": "output_limit",
+                   "extra": "PRIVATE", "model_calls": [
+                       {"finish_reason": "PRIVATE", "token_counts": {"prompt": True, "thinking": 10**20}},
+                       {"finish_reason": "MAX_TOKENS", "token_counts": {"total": 42}},
+                   ]}
+        for code, output, expected in (
+            (1, json.dumps(failure).encode(), "completion_verification"),
+            (1, b'{"stage":"PRIVATE","failure_reason":"PRIVATE"}', "worker_response"),
+            (1, b"", "worker_response"), (-9, b"PRIVATE", "worker_response"),
+            (0, b"PRIVATE", "worker_response"), (0, b'{"recommendation":42}', "worker_response"),
+            (0, b"x" * (cloud_review.MAX_RESPONSE + 1), "worker_response"),
+        ):
+            with (self.subTest(code=code, size=len(output)),
+                  patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "fixture-project"}),
+                  patch.object(cloud_review.subprocess, "Popen") as popen, patch("builtins.print") as log):
+                process = popen.return_value.__enter__.return_value
+                process.returncode = code
+                process.communicate.return_value = (output, b"PRIVATE")
+                response = self.client.post(ROUTE, params=QUERY)
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json(), {"detail": "Repository review could not be completed."})
+                log.assert_called_once()
+                line = log.call_args.args[0]
+                self.assertNotIn("PRIVATE", line)
+                event = json.loads(line)
+                self.assertEqual(event["stage"], expected)
+                if expected == "completion_verification":
+                    self.assertEqual(event["model_call_count"], 2)
+                    first, last = event["model_calls"]
+                    self.assertIsNone(first["finish_reason"])
+                    self.assertTrue(all(n is None for n in first["token_counts"].values()))
+                    self.assertEqual(last["token_counts"]["total"], 42)
+                    self.assertEqual(last["finish_reason"], "MAX_TOKENS")
+        failure["model_calls"] *= 2
+        self.assertNotIn("model_calls", cloud_review._worker_failure(failure).fields)
+
     def test_worker_uses_keyless_environment(self) -> None:
         with (patch.dict(os.environ, {
             "GOOGLE_CLOUD_PROJECT": "fixture-project",
@@ -558,3 +608,70 @@ class WorkerTests(IsolatedAsyncioTestCase):
             self.assertEqual(requests[1].contents[-1].parts[0].function_response.response, evidence)
             self.assertEqual(list(repo.iterdir()), [])
             git.assert_not_called()
+
+    async def test_pre_inference_failures(self) -> None:
+        from src import git_tools, github_review
+
+        def screen(*args):
+            return github_review._filter_evidence(b"PRIVATE")
+
+        for effect, expected in ((ValueError("PRIVATE"), "repository_comparison"),
+                                 (screen, "evidence_filtering"), (None, "adk_execution")):
+            diagnostics = {}
+            with (self.subTest(stage=expected), TemporaryDirectory() as directory,
+                  patch.object(git_tools, "CONFIG"), patch.object(cloud_review, "compare", side_effect=effect, return_value=({}, {})),
+                  patch.object(github_review, "filtered_text", side_effect=RuntimeError("PRIVATE")),
+                  patch("google.adk.runners.InMemoryRunner", side_effect=RuntimeError("PRIVATE"))):
+                repo = Path(directory) / "repository"
+                repo.mkdir()
+                with self.assertRaises((ValueError, RuntimeError)):
+                    await cloud_review._worker(repo, "owner/project", "main", HEAD, diagnostics)
+                self.assertEqual(diagnostics, {"stage": expected})
+
+    async def test_mocked_model_failure_diagnostics(self) -> None:
+        from google.adk.models import LlmResponse
+        from google.adk.models.google_llm import Gemini
+        from google.genai import types
+        from src import git_tools
+
+        for report, finish, reason in (
+            ("Check apps/production/kubernetes/v1/deployment.yaml", "STOP", "recommendation_filtered"),
+            ("Review commit " + "0123456789abcdef" * 2, "STOP", "recommendation_filtered"),
+            ("x" * 32769, "STOP", "recommendation_too_large"),
+            ("PRIVATE", "MAX_TOKENS", "output_limit"),
+            ("PRIVATE", "SAFETY", "invalid_finish_reason"),
+            ("PRIVATE", None, "missing_finish_reason"),
+            (" ", "STOP", "empty_response"),
+            (None, "STOP", "model_error"),
+        ):
+            diagnostics = {"failure_reason": "execution_error"}
+            attempts = []
+
+            async def generate(_model, request, stream=False):
+                attempts.append(1)
+                if len(attempts) == 1:
+                    part = types.Part.from_function_call(name="inspect_repository", args={})
+                    stop = "STOP"
+                elif report is None:
+                    raise RuntimeError("PRIVATE")
+                else:
+                    part = types.Part(text=report)
+                    stop = finish
+                yield LlmResponse(content=types.Content(role="model", parts=[part]), finish_reason=stop,
+                                  usage_metadata=types.GenerateContentResponseUsageMetadata(total_token_count=37))
+
+            with (self.subTest(reason=reason), TemporaryDirectory() as directory,
+                  patch.object(git_tools, "CONFIG"),
+                  patch.object(cloud_review, "compare", return_value=({"success": True}, {})),
+                  patch.object(Gemini, "generate_content_async", generate)):
+                repo = Path(directory) / "repository"
+                repo.mkdir()
+                with self.assertRaises(ValueError):
+                    await cloud_review._worker(repo, "owner/project", "main", HEAD, diagnostics)
+                fields = cloud_review._worker_failure(diagnostics).fields
+                self.assertEqual(fields["failure_reason"], reason)
+                self.assertEqual(fields["stage"], "recommendation_filtering" if reason.startswith("recommendation")
+                                 else "completion_verification")
+                self.assertEqual(fields["model_call_count"], 2)
+                self.assertEqual(fields["model_calls"][0]["token_counts"]["total"], 37)
+                self.assertNotIn("PRIVATE", json.dumps(fields))

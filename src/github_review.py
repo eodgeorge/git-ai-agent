@@ -25,6 +25,17 @@ DEFAULT_EXCERPT_CHARS = 2048
 MAX_EXCERPT_CHARS = min(8192, MAX_EVIDENCE_BYTES)
 
 
+class EvidenceFilterError(ValueError):
+    """Local evidence screening failed, as distinct from normal withholding."""
+
+
+def _filter_evidence(raw: bytes, **options):
+    try:
+        return filtered_text(raw, **options)
+    except Exception:
+        raise EvidenceFilterError("Evidence screening failed.") from None
+
+
 def _review_limit(name: str, default: int, ceiling: int) -> int:
     try:
         value = int(os.environ.get(name, str(default)))
@@ -160,7 +171,7 @@ class PublicGitHub:
         raw = b64decode("".join(blob["content"].split()), validate=True)
         if len(raw) != size or sha1(f"blob {size}\0".encode() + raw).hexdigest() != digest:
             raise ValueError("GitHub blob contents did not match.")
-        return filtered_text(raw, path=path)
+        return _filter_evidence(raw, path=path)
 
 
 def _is_readable_entry(entry: tuple[str, str, int | None]) -> bool:
@@ -339,7 +350,7 @@ def compare(repository: str, base: str, head: str) -> tuple[dict, dict[str, str]
                 else:
                     diff_text = _unified_diff_text(label, before_text or "", after_text or "")
                     if diff_text:
-                        safe_diff, diff_reason = filtered_text(diff_text.encode("utf-8"), path=path, diff=True)
+                        safe_diff, diff_reason = _filter_evidence(diff_text.encode("utf-8"), path=path, diff=True)
                         if diff_reason:
                             item["findings"] = [diff_reason]
                         elif safe_diff:
