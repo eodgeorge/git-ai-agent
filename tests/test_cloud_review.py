@@ -783,6 +783,8 @@ class WorkerTests(IsolatedAsyncioTestCase):
                     await cloud_review._worker(repo, "owner/project", "main", HEAD, diagnostics)
                 fields = cloud_review._worker_failure(diagnostics).fields
                 self.assertEqual(fields["failure_reason"], reason)
+                self.assertEqual(fields["attempt_count"], 2)
+                self.assertEqual(len(attempts), 2)
                 self.assertEqual(fields["stage"], "recommendation_filtering" if reason.startswith("recommendation")
                                  else "completion_verification")
                 self.assertEqual(fields["model_call_count"], 2)

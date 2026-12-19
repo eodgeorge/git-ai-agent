@@ -1,6 +1,6 @@
 # Cloud Run operator runbook
 
-Cloud Run serves a one-shot, read-only ADK review at `POST /review/<alias>?head=<branch>`. Its deployment defaults are project `agent-k8s-management-516108`, region `europe-west2` and environment `production`. Those defaults retain the existing service, registry, and runtime identity names. Gemini keeps its existing Enterprise configuration, global endpoint, model, call limits and timeouts. Cloud Run IAM authenticates callers. The attached runtime service account supplies keyless ADC and has the model prediction permission. Existing project and organisation IAM still applies.
+Cloud Run serves a one-shot, read-only ADK review at `POST /review/<alias>?head=<branch>`. Its deployment defaults are project `agent-k8s-management-516108`, region `europe-west2` and environment `production`. Those defaults retain the existing service, registry, and runtime identity names. Gemini keeps its existing Enterprise configuration, global endpoint, model, logical call limits and maximum request timeout. Cloud Run IAM authenticates callers. The attached runtime service account supplies keyless ADC and has the model prediction permission. Existing project and organisation IAM still applies.
 
 Configure aliases with a public GitHub owner/repository and a base branch. Every invoker can review every configured alias. Use separate service boundaries for different audiences. The hosted service resolves both branch tips once, then reads immutable trees and verifies selected blob bytes against their Git object IDs. It asks GitHub to compare the pinned commits, then compares the merge-base tree with the feature head tree, equivalent to `git diff base...head`. Changes confined to the base branch stay outside the review. This endpoint accepts no arbitrary prompt, repository URL, filesystem path or credentials.
 
@@ -11,7 +11,8 @@ GitHub requests use anonymous HTTPS GET to the fixed API origin with redirects a
 Use Terraform 1.7 or later for the mocked provider plans.
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+uv sync --locked
+uv run --no-sync python -m unittest discover -s tests -v
 terraform fmt -check -recursive deployment
 terraform -chdir=deployment/state-bootstrap init -backend=false
 terraform -chdir=deployment/state-bootstrap validate
@@ -299,6 +300,56 @@ After operator approval and identity apply, verify the existing service Invoker 
 | `GIT_AI_PR_REVIEW_ENABLED` | Unset or `false` until separate paid review approval, then `true` |
 
 Repeat the same-repository SHA and fork checks in step 4 for Kubernetes. Keep the job advisory.
+
+### Investigating hosted failures
+
+Use Cloud Logging with the service, revision and time window of the affected workflow. Correlate the request status and latency with the instance and the application event. For the two incidents on 17 and 19 December 2026 the original revision was `ai-proj-git-ai-agent-00010-qq7`.
+
+```text
+resource.type="cloud_run_revision"
+resource.labels.service_name="ai-proj-git-ai-agent"
+resource.labels.location="europe-west2"
+jsonPayload.event="repository_review"
+```
+
+The service maps multiple worker failures to HTTP 502. Check the stage and failure reason first. Repository comparison uses separate GitHub diagnostics. An application HTTP 504 with `worker_execution` means the parent killed the worker group. A model HTTP 504 is identified by `upstream_status` inside an attempt. A Cloud Run deadline can end a request without a corresponding completed application event. The service's busy response (429) is separate from a model rate limit.
+
+Previously, the agent's `model_failed` callback reduced non-cancellation exceptions to `model_error`. The session snapshot preserved the generic reason and available usage. The worker detected the missing verified report during completion verification. Neither that stage nor missing usage identifies the originating exception. A roughly 61-second workflow failure is compatible with startup, GitHub comparison and a 45-second request. Earlier provider 504 observations support investigating this possibility. They cannot establish the cause of either historical failure.
+
+The hosted adapter records bounded facts before that callback. Both ends of the worker pipe validate them. Example synthetic application records follow.
+
+```json
+{"severity":"INFO","event":"repository_review","outcome":"completed","review_duration_ms":32100,"attempt_count":3,"provider_calls":[{"duration_ms":5200,"attempts":[{"failure_category":"rate_limit","upstream_status":429,"provider_code":"RESOURCE_EXHAUSTED","retry_eligible":true},{}],"retry_outcome":"returned"},{"duration_ms":18000,"attempts":[{}],"retry_outcome":"none"}]}
+{"severity":"INFO","event":"repository_review","outcome":"failed","review_duration_ms":65500,"stage":"completion_verification","failure_reason":"model_error","failure_category":"deadline","model_call_count":1,"model_calls":[{"finish_reason":null,"token_counts":{"prompt":null,"candidate_output":null,"thinking":null,"total":null}}],"attempt_count":1,"provider_calls":[{"duration_ms":44900,"attempts":[{"failure_category":"deadline","upstream_status":504,"provider_code":"DEADLINE_EXCEEDED","timeout_category":"upstream","retry_eligible":true}],"retry_outcome":"insufficient_time"}]}
+```
+
+Each provider_calls entry covers one logical generation including any backoff. An empty attempt object means no classified exception. A returned retry still requires successful completion and outbound screening. Eligibility describes the failure type. The outcome records any budget or guidance veto. An attempt counts entry into the generation adapter, even if credentials or transport fail before reaching the provider. A killed worker may leave no attempt metadata. Missing token counts cannot establish zero cost.
+
+### Hosted execution budget
+
+| Boundary | Previous | Current |
+| --- | --- | --- |
+| GitHub comparison downloads | 4 s per request, shared 20 s | unchanged |
+| Model request | 45 s SDK setting | up to 45 s SDK and cooperative wall clock, clipped to remaining time |
+| Review inference | two logical turns, up to two provider attempts | two logical turns, up to three provider attempts, one inspection |
+| Shared inference cutoff | worker kill only | 110 s from just before worker launch, including setup and comparison |
+| Worker group | 115 s | unchanged, leaving about 5 s for verification and cleanup |
+| Cloud Run | 130 s | unchanged |
+| Both advisory clients | curl 140 s, subprocess 145 s, job 5 min | unchanged |
+
+The parent passes a monotonic cutoff to the worker. Turn one leaves 30 seconds for the final turn and intervening work. A retry requires at least 15 seconds after backoff and any reservation, checked again on wake-up. These are scheduling thresholds, not latency guarantees. A blocked event loop remains subject to the parent kill. Cold start and network overhead can consume the outer margins.
+
+ADK 2.15.1 merges the agent's single-attempt retry option into the GenAI 2.34.0 client. The locked environment uses HTTPX. The prior path had no additional application retry. The hosted clone also pins one SDK attempt per request, disables automatic function calling and HTTP redirects, and accepts only non-streaming generation. Only a failed generation before any yielded output can be repeated. GitHub comparison, agent invocation, tool execution and verification are never replayed. Local publication retains its original model configuration.
+
+* HTTP 429 can indicate capacity or quota. Wait 2–3 seconds once for a plain rate limit. Decline structured quota or delay details.
+* HTTP 500 (internal or unknown), 502 (gateway), 503 (unavailable) and 504 (upstream deadline) permit one retry with 1–2 seconds of jittered delay when the canonical status is absent or consistent. For all statuses, integer Retry-After values through four seconds set a minimum before jitter. Decline longer or ambiguous guidance. See [Google's model API error guidance](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/api-errors).
+* Only an HTTPX connect timeout qualifies among transport exceptions. Read/write failures, ambiguous connection or TLS failures, application timeouts, authentication, permission and validation failures stop. No retry follows a returned response that fails filtering or verification.
+
+One additional request may incur another prompt and up to the existing 4,096 output-token limit, including when a gateway times out after upstream work. The model, LOW thinking level and evidence ceilings stay fixed. Compare retry frequency, provider status, duration and billing after rollout. Avoid recording prompts, responses, headers, raw errors or worker stderr.
+
+### Operator acceptance after release
+
+After human review and merge, follow step 5 above for the approved main commit. Verify the image digest, unchanged service timeout and identity, and reject unrelated plan changes. No new IAM, infrastructure or caller configuration is required. Confirm the authenticated health check and serving revision. With operator approval, run one advisory review on a small, same-repository fixture PR using the trusted workflow. Verify the base, merge-base and head against GitHub and check the advisory summary. Confirm the new revision's completed event and at most three attempts. Do not induce production failures. If a failure occurs, compare the event with provider metrics for the same window and check the stage before deciding on rollback. Keep acceptance output private.
 
 ## Rollback and teardown
 
