@@ -14,6 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
+from time import monotonic
 from urllib.error import HTTPError, URLError
 
 from fastapi import FastAPI, HTTPException, Request
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse
 from src.acceptance_session import FAILURES, MAX_MODEL_CALLS, TOKEN_FIELDS, completed_review, review_metadata
 from src.github_review import DownloadDeadline, DownloadLimit, EvidenceFilterError, compare, valid_repository
 from src.git_tools import InspectionError
+from src.hosted_diagnostics import model_facts
 from src.publication_repo import PublicationError, validate_branch
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -118,7 +120,7 @@ def _worker_failure(data: dict) -> ReviewFailure:
         return ReviewFailure("worker_response")
     calls = data.get("model_calls")
     if not isinstance(calls, list) or len(calls) > MAX_MODEL_CALLS or not all(isinstance(c, dict) for c in calls):
-        return ReviewFailure(stage, reason)
+        return ReviewFailure(stage, reason, **model_facts(data))
     safe_calls = []
     for call in calls:
         finish = call.get("finish_reason")
@@ -134,7 +136,7 @@ def _worker_failure(data: dict) -> ReviewFailure:
                 for key in TOKEN_FIELDS
             },
         })
-    return ReviewFailure(stage, reason, model_call_count=len(calls), model_calls=safe_calls)
+    return ReviewFailure(stage, reason, model_call_count=len(calls), model_calls=safe_calls, **model_facts(data))
 
 
 def _run_worker(workspace: Path, repo: Path, slug: str, base: str, head: str) -> dict:
@@ -152,6 +154,7 @@ def _run_worker(workspace: Path, repo: Path, slug: str, base: str, head: str) ->
     for key in ("GIT_AI_REVIEW_MAX_FILES", "GIT_AI_REVIEW_MAX_EXCERPT_CHARS"):
         if (value := os.environ.get(key)) is not None:
             env[key] = value
+    env["REVIEW_DEADLINE"] = str(monotonic() + 110)
     with subprocess.Popen(
         [sys.executable, "-m", "src.cloud_review", "--worker", str(repo), slug, base, head],
         cwd=APP_ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -179,6 +182,25 @@ def _run_worker(workspace: Path, repo: Path, slug: str, base: str, head: str) ->
     return result
 
 
+def failure_category(fields: dict) -> str:
+    calls = fields.get("provider_calls")
+    if calls:
+        last = calls[-1]
+        if last["attempts"] and "failure_category" in last["attempts"][-1]:
+            return last["attempts"][-1]["failure_category"]
+        if last.get("retry_outcome") == "insufficient_time":
+            return "deadline"
+    if fields["failure_reason"] == "inspection_failed":
+        return "validation"
+    if fields["stage"] == "completion_verification":
+        return "completion"
+    if fields["stage"] == "repository_comparison" and fields["failure_reason"] != "validation_failed":
+        return "comparison"
+    if fields["stage"] in ("worker_setup", "worker_response", "adk_execution"):
+        return "application"
+    return "validation"
+
+
 @app.post("/review/{alias}")
 def review(alias: str, request: Request) -> JSONResponse:
     """Review a feature branch of an operator-allowlisted public repo."""
@@ -200,6 +222,7 @@ def review(alias: str, request: Request) -> JSONResponse:
         raise HTTPException(400, "Head must differ from the configured base.")
     if not _BUSY.acquire(blocking=False):
         raise HTTPException(429, "A review is already running.")
+    started = monotonic()
     diagnostics = {}
     outcome = "failed"
     try:
@@ -208,6 +231,9 @@ def review(alias: str, request: Request) -> JSONResponse:
             repo = workspace / "repository"
             repo.mkdir(mode=0o700)
             result = _run_worker(workspace, repo, slug, base, head)
+        facts = result.pop("_diagnostics", {})
+        if isinstance(facts, dict):
+            diagnostics = model_facts(facts)
         outcome = "completed"
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except subprocess.TimeoutExpired:
@@ -221,6 +247,11 @@ def review(alias: str, request: Request) -> JSONResponse:
         raise HTTPException(502, "Repository review could not be completed.") from None
     finally:
         _BUSY.release()
+        diagnostics["review_duration_ms"] = int((monotonic() - started) * 1000)
+        if outcome == "timeout":
+            diagnostics.update(failure_category="deadline", timeout_category="worker")
+        elif outcome == "failed":
+            diagnostics["failure_category"] = failure_category(diagnostics)
         print(json.dumps({"severity": "INFO", "event": "repository_review", "outcome": outcome, **diagnostics}), flush=True)
 
 
@@ -232,6 +263,7 @@ async def _worker(repo: Path, slug: str, base: str, head: str, diagnostics: dict
 
     from git_agent.agent import HOSTED_COMPARISON, root_agent
     from src import git_tools
+    from src.hosted_model import HostedGemini
     from src.security import safe_recommendation
 
     # This override is process-local. The agent and its tool still authorise the path.
@@ -240,6 +272,7 @@ async def _worker(repo: Path, slug: str, base: str, head: str, diagnostics: dict
     git_tools._authorise(str(repo))
     if diagnostics is None:
         diagnostics = {}
+    deadline = float(os.environ.get("REVIEW_DEADLINE", monotonic() + 110))
     diagnostics["stage"] = "repository_comparison"
     try:
         evidence, refs = compare(slug, base, head, progress=diagnostics)
@@ -256,9 +289,12 @@ async def _worker(repo: Path, slug: str, base: str, head: str, diagnostics: dict
     commits = {refs[key] for key in ("base_sha", "merge_base_sha", "head_sha") if key in refs}
     diagnostics["stage"] = "adk_execution"
     # The worker process terminates after this one request.
+    model = HostedGemini.for_review(root_agent.model, deadline)
+    agent = root_agent.clone(update={"model": model})
+    diagnostics["provider_calls"] = model.calls
     binding = HOSTED_COMPARISON.set((str(repo), evidence))
     try:
-        async with InMemoryRunner(agent=root_agent, app_name="git_agent") as runner:
+        async with InMemoryRunner(agent=agent, app_name="git_agent") as runner:
             service = runner.session_service
             session = await service.create_session(app_name="git_agent", user_id="review")
             message = types.Content(role="user", parts=[types.Part(text=str(repo))])
@@ -300,6 +336,7 @@ if __name__ == "__main__":
     try:
         result = asyncio.run(_worker(Path(sys.argv[2]), *sys.argv[3:], diagnostics=diagnostics))
         diagnostics["stage"] = "worker_response"
+        result["_diagnostics"] = model_facts(diagnostics)
         output = json.dumps(result)
         if len(output) > MAX_RESPONSE - 1:
             raise ValueError("Excessive worker response.")

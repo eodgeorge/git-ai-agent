@@ -13,6 +13,9 @@
 !src/security.py
 !src/cloud_review.py
 !src/github_review.py
+!src/runtime_values.py
+!src/hosted_model.py
+!src/hosted_diagnostics.py
 
 # Exclude generated federation credentials explicitly
 gha-creds-*.json

@@ -14,7 +14,7 @@ WORKDIR /app
 COPY --from=dependencies /app/.venv /app/.venv
 COPY git_agent/__init__.py git_agent/agent.py /app/git_agent/
 COPY src/acceptance_session.py src/fingerprint.py src/git_tools.py src/publication_repo.py src/security.py /app/src/
-COPY src/cloud_review.py src/github_review.py src/runtime_values.py /app/src/
+COPY src/cloud_review.py src/github_review.py src/runtime_values.py src/hosted_model.py src/hosted_diagnostics.py /app/src/
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     OTEL_SDK_DISABLED=true OTEL_TRACES_EXPORTER=none OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none
 USER 10001:10001
