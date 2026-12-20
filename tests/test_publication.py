@@ -26,6 +26,24 @@ from src.publication_repo import (
 )
 from src.security import filtered_text
 
+ACCOUNT = b"""apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: investigator
+automountServiceAccountToken: false
+"""
+PATCH = b"""- op: replace
+  path: /metadata/name
+  value: ai-proj-k8s-dev-investigator
+- op: add
+  path: /metadata/namespace
+  value: ai-proj-k8s-dev
+- op: add
+  path: /metadata/annotations
+  value:
+    iam.gke.io/gcp-service-account: ai-proj-k8s-dev-runtime@example-project.iam.gserviceaccount.com
+"""
+
 IDENTITY = {
     "GIT_AUTHOR_NAME": "Publication Fixture", "GIT_AUTHOR_EMAIL": "author@example.invalid",
     "GIT_COMMITTER_NAME": "Publication Fixture", "GIT_COMMITTER_EMAIL": "author@example.invalid",
@@ -528,6 +546,127 @@ class PublicationTests(unittest.TestCase):
         self.assertTrue(evidence["success"])
         self.assertNotIn("private hunk", json.dumps(evidence))
         self.assertIn("Publication content withheld", json.dumps(evidence))
+
+    def test_account_selection_exact_bytes_and_outgoing_history(self):
+        from hashlib import sha256
+
+        from src.publication_repo import reviewable_findings
+
+        git(self.repo, "init", "--initial-branch=ai-proj/account")
+        files = {"service-account.yaml": ACCOUNT.replace(b"\n", b"\r\n"), "service-account-patch.yml": PATCH}
+        for path, raw in files.items():
+            (self.repo / path).write_bytes(raw)
+        state = self.state()
+        plan = make_plan(state, self.destination(state), tuple(files), "Review account")
+        self.assertEqual(set(plan.reviews), set(files))
+        self.assertEqual(dict(plan.files), {path: sha256(raw).hexdigest() for path, raw in files.items()})
+        for inspect in (git_tools.git_status, inspection_for_publication):
+            review = inspect(str(self.repo))
+            self.assertTrue(review["success"])
+            self.assertEqual(len(review["changes"]), 2)
+            for change in review["changes"]:
+                self.assertNotIn("evidence", change)
+                self.assertIn("Potential credential material", change["findings"])
+        git(self.repo, "add", "--", *files)
+        _verify_stage(self.repo, plan)
+        git(self.repo, "commit", "-m", "Account fixture")
+        state = self.state()
+        history = make_plan(state, self.destination(state), (), None, push_only=True)
+        self.assertEqual({entry.split(":", 1)[1] for entry in history.reviews}, set(files))
+
+        path = "service-account.yaml"
+        raw = ACCOUNT + b"unexpected: true\n"
+        (self.repo / path).write_bytes(raw)
+        state = self.state()
+        with self.assertRaises(PublicationError):
+            reviewable_findings(state, path, sha256(raw).hexdigest())
+        with self.assertRaisesRegex(PublicationError, "blocked"):
+            make_plan(state, self.destination(state), (path,), "Reject extra field")
+        git(self.repo, "add", "--", path)
+        with self.assertRaises(PublicationError):
+            _verify_stage(self.repo, plan)
+        git(self.repo, "commit", "-m", "Unsupported fixture")
+        state = self.state()
+        with self.assertRaisesRegex(PublicationError, "history.*blocked"):
+            make_plan(state, self.destination(state), (), None, push_only=True)
+
+    def test_account_hosted_evidence_stays_withheld(self):
+        from src.github_review import PublicGitHub, compare
+
+        tree = {path: ("100644", "f" * 40, 100) for path in ("service-account.yaml", "service-account-patch.yml")}
+        with (patch.object(PublicGitHub, "verify_repository"),
+              patch.object(PublicGitHub, "resolve", side_effect=[("a" * 40, "b" * 40), ("c" * 40, "d" * 40)]),
+              patch.object(PublicGitHub, "merge_base", return_value=("a" * 40, "b" * 40)),
+              patch.object(PublicGitHub, "tree", side_effect=[{}, tree]),
+              patch.object(PublicGitHub, "excerpt") as excerpt):
+            evidence, _ = compare("owner/project", "main", "feature")
+        self.assertEqual(evidence["withheld_count"], 2)
+        excerpt.assert_not_called()
+
+    def test_account_publication_requires_local_review(self):
+        labels = b"  labels:\n    app.kubernetes.io/name: worker\n    environment: staging\n"
+        metadata = labels + b"  annotations:\n    " + PATCH.split(b"    ")[-1]
+        for suffix in ("yaml", "yml"):
+            for raw in (ACCOUNT, ACCOUNT.replace(b"false", b"true"), ACCOUNT.replace(b"automount", metadata + b"automount"),
+                        ACCOUNT.split(b"automount")[0], PATCH,
+                        PATCH.replace(b"ai-proj-k8s-dev", b"test-eu-2").replace(b"example-project", b"sample-12345")):
+                path = "infra/service-account" + ("-patch." if raw.startswith(b"-") else ".") + suffix
+                with self.subTest(path=path, size=len(raw)):
+                    self.assertEqual(publication_risk(path, raw)[0], "review")
+        for raw in (ACCOUNT, PATCH):
+            self.assertIsNone(filtered_text(raw, path="example.yaml")[0])
+
+    def test_account_hard_exclusions(self):
+        name = "service-account.yaml"
+        for path in ("service-account.json", "service-account.txt", "service-account-secret.yaml",
+                     "kubeconfig", "credentials.yaml", ".env", "repositories.local.json",
+                     "credentials/" + name, "SECRETS/config/" + name, ".ssh/" + name,
+                     ".aws/" + name, ".kube/" + name, "node_modules/" + name):
+            with self.subTest(path=path):
+                self.assertEqual(publication_risk(path, ACCOUNT)[0], "blocked")
+        fake = json.dumps({"type": "service_account", "private_key": "example"}).encode()
+        self.assertEqual(publication_risk("service-account.json", fake)[0], "blocked")
+        for number, raw in enumerate((
+            fake, b"\x00", b"\xff", b"[]", b"kind: [", b"[" * 1000, ACCOUNT + b" " * 8192,
+            ACCOUNT + b"---\nkind: Secret\ndata: {}\n", ACCOUNT + b"---\n" + ACCOUNT,
+            b"kind: Secret\nstringData: {}\n", b"kind: Secret\ndata: {}\n",
+            ACCOUNT + b"data: {}\n", ACCOUNT + b"secrets: []\n", ACCOUNT + b"kind: ServiceAccount\n",
+            ACCOUNT + b"# " + b"Bearer " + b"synthetic-only\n",
+            ACCOUNT + b"-" * 5 + b"BEGIN " + b"PRIVATE KEY-----\n",
+            ACCOUNT.replace(b"investigator", b"1e5"), ACCOUNT.replace(b"investigator", b"08"),
+            ACCOUNT.replace(b"investigator", b"worker\n  labels: {app: first, app: second}"),
+            ACCOUNT.replace(b"investigator", b"worker\n  labels: {app: [" + b"a," * 150 + b"]}"),
+            ACCOUNT.replace(b"v1", b"v2"), ACCOUNT.replace(b"metadata:", b"metadata: &anchor"),
+            ACCOUNT.replace(b"investigator", b"*alias"), ACCOUNT.replace(b"name:", b"<<: {}\n  name:"),
+            ACCOUNT.replace(b"name:", b"name: previous\n  name:"),
+            ACCOUNT.replace(b"investigator", b"!!python/object:fixture {}"),
+            ACCOUNT.replace(b"investigator", b"!!str sample"),
+            ACCOUNT.replace(b"investigator", b"worker\n  labels:\n    auth-token: synthetic"),
+            ACCOUNT.replace(b"investigator", b"worker\n  annotations: {other: synthetic}"),
+            ACCOUNT.replace(b"investigator", b"worker\n  labels: {app: 123}"),
+            ACCOUNT.replace(b"investigator", b"worker\n  labels: {app: sk-" + b"x" * 18 + b"}"),
+            *(ACCOUNT.replace(b"false", value) for value in (b'"false"', b"0", b"yes", b"null", b"synthetic", b"[]")),
+        )):
+            with self.subTest(case=number):
+                self.assertEqual(publication_risk(name, raw), ("blocked", "Credential or local configuration path"))
+
+    def test_account_patch_is_closed_to_unknown_operations_and_values(self):
+        for number, raw in enumerate((
+            PATCH.split(b"- op: add")[0] * 2,
+            PATCH.replace(b"replace", b"copy"), PATCH.replace(b"replace", b"test"),
+            PATCH + PATCH, PATCH + b"---\n{}\n", PATCH.replace(b"replace", b"remove"),
+            PATCH.replace(b"replace", b"add\n  op: replace"), PATCH.replace(b"replace", b"add\n  from: /other"),
+            PATCH.replace(b"/metadata/name\n", b"/data/key\n"),
+            PATCH.replace(b"ai-proj-k8s-dev-investigator", b"true"),
+            PATCH.replace(b"ai-proj-k8s-dev-investigator", b"invalid/path"),
+            PATCH.replace(b"ai-proj-k8s-dev-investigator", b"Bearer " + b"synthetic-only"),
+            PATCH.replace(b"iam.gke.io/gcp-service-account", b"other/key"),
+            PATCH + b"    other: synthetic\n", PATCH.replace(b".com", b".com.invalid"),
+            PATCH.replace(b"example-project", b"bad_project"), PATCH.replace(b"@example", b"@@example"),
+            PATCH.replace(b"ai-proj-k8s-dev-runtime", b"abc"),
+        )):
+            with self.subTest(case=number):
+                self.assertEqual(publication_risk("service-account-patch.yml", raw)[0], "blocked")
 
     def test_hard_exclusions_and_review_omitted_files(self) -> None:
         (self.repo / ".env").write_text("example")

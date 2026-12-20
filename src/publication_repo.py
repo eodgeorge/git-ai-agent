@@ -383,13 +383,114 @@ def _publication_workflow_text(path: str, text: str) -> tuple[str, set[int]]:
     return permissions_text, runtime_offsets
 
 
+class _AccountLoader(yaml.SafeLoader):
+    """Bound composition before descending. Only simple literal YAML is supported."""
+
+    depth = 0
+    remaining = 128
+
+    def compose_node(self, parent, index):
+        event = self.peek_event()
+        if (self.depth >= 6 or self.remaining <= 0 or isinstance(event, AliasEvent)
+                or event.anchor is not None or event.tag is not None):
+            raise yaml.YAMLError("Unsupported resource structure")
+        self.remaining -= 1
+        self.depth += 1
+        node = super().compose_node(parent, index)
+        self.depth -= 1
+        if isinstance(node, ScalarNode) and (
+            node.start_mark.line != node.end_mark.line or node.style in ("|", ">")
+            # Numeric resolution differs between YAML readers. Require quotes here.
+            or node.style is None and re.fullmatch(r"[0-9]+(?:[eE][+-]?[0-9]+)?", node.value)
+            or node.tag != "tag:yaml.org,2002:str" and not (
+                node.tag == "tag:yaml.org,2002:bool" and node.value in ("true", "false")
+            )
+        ):
+            raise yaml.YAMLError("Unsupported resource scalar")
+        return node
+
+    def construct_mapping(self, node, deep=False):
+        keys = set()
+        for key, _ in node.value:
+            if (not isinstance(key, ScalarNode) or key.tag != "tag:yaml.org,2002:str"
+                    or key.value == "<<" or key.value in keys):
+                raise yaml.YAMLError("Ambiguous resource mapping")
+            keys.add(key.value)
+        return super().construct_mapping(node, deep)
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_LABEL_PART = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9_.-]{0,61}[a-zA-Z0-9])?")
+_IDENTITY = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com")
+
+
+def _dns_name(value: object) -> bool:
+    return (isinstance(value, str) and len(value) <= 253
+            and all(_DNS_LABEL.fullmatch(part) for part in value.split("."))
+            and not any(has_secret(part) for part in re.split("[.-]", value)))
+
+
+def _account_labels(labels: object) -> bool:
+    if not isinstance(labels, dict) or not labels:
+        return False
+    for key, value in labels.items():
+        prefix, separator, name = key.rpartition("/")
+        if ((separator and not _dns_name(prefix)) or not _LABEL_PART.fullmatch(name)
+                or re.search(r"password|passwd|secret|token|key|credential|auth", key, re.IGNORECASE)
+                or not isinstance(value, str) or not _LABEL_PART.fullmatch(value)
+                or has_secret(key) or has_secret(value)):
+            return False
+    return True
+
+
+def _account_metadata(field: str, value: object) -> bool:
+    if field == "name":
+        return _dns_name(value)
+    if field == "namespace":
+        return _dns_name(value) and "." not in value
+    if field == "labels":
+        return _account_labels(value)
+    if field == "annotations" and isinstance(value, dict) and set(value) == {"iam.gke.io/gcp-service-account"}:
+        identity = value["iam.gke.io/gcp-service-account"]
+        return isinstance(identity, str) and bool(_IDENTITY.fullmatch(identity))
+    return False
+
+
+def _service_account(raw: bytes) -> bool:
+    """Recognise a small publication-only subset. Never transform the approved bytes."""
+    if len(raw) > 8192 or re.search(rb'[^\x20-\x7e\r\n]|[#%\\]|\r(?!\n)', raw):
+        return False
+    try:
+        document = yaml.load(raw.decode("ascii"), Loader=_AccountLoader)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return False
+    if isinstance(document, dict):
+        metadata = document.get("metadata")
+        return (document.get("apiVersion") == "v1" and document.get("kind") == "ServiceAccount"
+                and set(document) <= {"apiVersion", "kind", "metadata", "automountServiceAccountToken"}
+                and isinstance(document.get("automountServiceAccountToken", False), bool)
+                and isinstance(metadata, dict) and "name" in metadata
+                and all(_account_metadata(key, value) for key, value in metadata.items()))
+    if not isinstance(document, list) or not 1 <= len(document) <= 3:
+        return False
+    seen = set()
+    for step in document:
+        if (not isinstance(step, dict) or set(step) != {"op", "path", "value"}
+                or step["op"] not in ("add", "replace")
+                or step["path"] not in ("/metadata/name", "/metadata/namespace", "/metadata/annotations")
+                or step["path"] in seen or not _account_metadata(step["path"].split("/")[-1], step["value"])):
+            return False
+        seen.add(step["path"])
+    return True
+
+
 def publication_risk(path: str, raw: bytes) -> tuple[str, str] | None:
     """Distinguish hard exclusions from material eligible for informed review."""
     return _screen(path, raw, None)
 
 
 def _screen(path: str, raw: bytes, findings: list[Finding] | None) -> tuple[str, str] | None:
-    _parts(path)
+    parts = _parts(path)
     name = Path(path).name.lower()
     finding = path_finding(path)
     is_example = name == ".env.example"
@@ -397,6 +498,16 @@ def _screen(path: str, raw: bytes, findings: list[Finding] | None) -> tuple[str,
     # directories retain their hard exclusion.
     if is_example:
         finding = path_finding(str(Path(path).with_name("example.txt")))
+    # Keep sensitive ancestors, unrelated filename rules and all raw-content checks.
+    account = bool(
+        finding == "Potential credential material"
+        and re.fullmatch(r"service[-_.]account(?:-patch)?\.ya?ml", name)
+        and not any(path_finding(part) for part in parts[:-1])
+        and not path_finding(str(Path(path).with_name("resource.yaml")))
+        and _service_account(raw)
+    )
+    if account:
+        finding = None
     if name in _LOCAL_ONLY or finding == "Potential credential material":
         return "blocked", "Credential or local configuration path"
     if finding:
@@ -443,6 +554,8 @@ def _screen(path: str, raw: bytes, findings: list[Finding] | None) -> tuple[str,
             if not has_secret(remaining):
                 return None
         return "review", reason or "Filename withheld by local filtering"
+    if account:
+        return "review", "ServiceAccount content withheld from model evidence"
     return None
 
 
