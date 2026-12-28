@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 
+from .publication_description import SUBJECT as _COMMIT_SUBJECT
 from .git_tools import InspectionError
 from .publication_remote import Destination, GitHub, existing_slug, github_slug, remote_config
 from .publication_repo import PublicationError, RepositoryState, git_read, oid, repository_state, validate_branch
@@ -196,7 +197,7 @@ def make_pr_plan(
             or type(comparison.get("file_count")) is not int or comparison["file_count"] <= 0):
         raise PublicationError("GitHub did not verify feature changes relative to the base.")
     subject = git_read(state.repository, ("show", "-s", "--format=%s", state.head), 4096).decode().strip()
-    match = re.fullmatch(r"ai-proj:[1-9][0-9]{0,17}-([A-Za-z0-9][A-Za-z0-9 .,_/()-]{0,78})", subject)
+    match = _COMMIT_SUBJECT.fullmatch(subject)
     title = match[1] if match and not has_secret(subject) else f"Publish feature commit {state.head[:12]}"
     purpose = match[1] if match and not has_secret(subject) else "Publish the committed feature changes listed below."
     body = _description(state.repository, state.head, base_commit, purpose, test_evidence)

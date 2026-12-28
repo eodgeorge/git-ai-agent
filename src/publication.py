@@ -25,9 +25,10 @@ from .publication_repo import (
     Finding, PublicationError, RepositoryState, changed_file, conversion_blocks, git_read, git_write, next_number,
     oid, publication_risk, repository_state, reviewable_findings, show_path, validate_branch,
 )
+from .publication_description import DESCRIPTION as _DESCRIPTION
+from .publication_description import MAX_DESCRIPTION
 from .security import has_secret
 
-_DESCRIPTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,_/()-]{0,78}")
 _IDENTITY = re.compile(r"([^<>\r\n]+) <([^<>\r\n ]+)> \d+ [+-]\d{4}")
 _MAX_PLAN_FILES = 2048
 
@@ -375,6 +376,29 @@ def _screen_selection(
     return tuple(files), reviews, tuple(verified)
 
 
+def _description_error(value: str | None) -> str | None:
+    """Return a fixed diagnostic without disclosing the operator's input."""
+    if not value or not value.strip():
+        return "A commit description is required."
+    if len(value) > MAX_DESCRIPTION:
+        return f"Commit description exceeds {MAX_DESCRIPTION} characters before numbering."
+    if not _DESCRIPTION.fullmatch(value):
+        return ("Use one line starting with an ASCII letter or digit. "
+                "Allowed punctuation is . , _ / ( ) - and spaces are permitted.")
+    if has_secret(value):
+        return "Potentially sensitive description. Remove sensitive content."
+    return None
+
+
+def _read_description() -> str:
+    while True:
+        value = input("Enter the reviewed commit description without numbering: ").strip()
+        error = _description_error(value)
+        if error is None:
+            return value
+        print(error, file=sys.stderr, flush=True)
+
+
 def make_plan(
     state: RepositoryState, destination: Destination, selected: tuple[str, ...],
     description: str | None, *, push_only: bool = False, base: str = "main", bootstrap: bool = False,
@@ -396,8 +420,8 @@ def make_plan(
     message = None
     identity = ()
     if selected:
-        if not description or not _DESCRIPTION.fullmatch(description) or has_secret(description):
-            raise PublicationError("Use a short, single-line, non-sensitive commit description.")
+        if error := _description_error(description):
+            raise PublicationError(error)
         message = f"ai-proj:{next_number(state)}-{description}"
         identity = _identity(state.repository)
     outgoing, history_reviews = _outgoing(state, destination)
@@ -954,7 +978,9 @@ def main() -> int:
         if not selection and not args.push_only and state.head == destination.tip and not args.pr:
             print("No files selected and no outgoing commit. No writes performed.")
             return 0
-        description = input("Enter the reviewed commit description without numbering: ").strip() if selection else None
+        description = _read_description() if selection else None
+        if selection and repository_state(str(state.repository)) != state:
+            raise PublicationError("Local repository changed during description entry. Start a fresh plan.")
         plan = make_plan(state, destination, selection, description,
                          push_only=args.push_only or (not selection and bool(state.head)),
                          base=args.base, bootstrap=args.bootstrap_main, request_pr=args.pr, resolutions=resolutions)
