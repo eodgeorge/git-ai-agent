@@ -519,12 +519,12 @@ class GitHubEvidenceTests(TestCase):
         self.assertFalse(any("omitted" in line for line in evidence["limitations"]))
 
     def test_hosted_instructions_keep_publication_guidance_workstation_only(self) -> None:
-        from git_agent.agent import INSTRUCTION
+        from git_agent.agent import REPORT_INSTRUCTION
 
-        hosted, workstation = INSTRUCTION.split("For workstation review", 1)
+        hosted, workstation = REPORT_INSTRUCTION.split("For workstation review", 1)
         self.assertIn("hosted committed-source review", hosted.lower())
-        self.assertIn("potential operational risks", INSTRUCTION.lower())
-        self.assertIn("observed\nruntime outcomes", INSTRUCTION.lower())
+        self.assertIn("potential operational risks", REPORT_INSTRUCTION.lower())
+        self.assertIn("observed\nruntime outcomes", REPORT_INSTRUCTION.lower())
         for phrase in ("what to stage", "leave staged", "staged and unstaged", "commit message", "uninitialised"):
             self.assertNotIn(phrase, hosted.lower())
             self.assertIn(phrase, workstation.lower())
@@ -678,6 +678,8 @@ class WorkerTests(IsolatedAsyncioTestCase):
                 result = await cloud_review._worker(repo, "owner/project", "main", HEAD)
             self.assertEqual(result, {"recommendation": report, **refs})
             self.assertEqual(len(requests), 2)
+            self.assertIn("Call inspect_repository exactly once", requests[0].config.system_instruction)
+            self.assertEqual(requests[1].config.tool_config.function_calling_config.mode, "NONE")
             self.assertIn("Check resource quantities, units, and case-sensitive\nsuffixes.",
                           requests[1].config.system_instruction)
             self.assertEqual(requests[1].contents[-1].parts[0].function_response.response, evidence)

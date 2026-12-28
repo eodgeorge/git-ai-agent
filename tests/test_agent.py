@@ -175,6 +175,74 @@ class AgentTests(IsolatedAsyncioTestCase):
                                  None if isinstance(result, Exception) else 103)
                 self.assertNotIn(self.secret, json.dumps(metadata))
 
+    async def test_publication_provider_requests(self):
+        from google.auth.credentials import AnonymousCredentials
+        from google.genai import Client
+
+        requests = []
+
+        async def respond(method, path, body, options):
+            requests.append(body)
+            part = ({"functionCall": {"name": "inspect_repository", "args": {}}, "thoughtSignature": "YWJj"}
+                    if len(requests) == 1 else {"text": "Review five changes."})
+            return types.HttpResponse(body=json.dumps({"candidates": [{
+                "content": {"role": "model", "parts": [part]}, "finishReason": "STOP",
+            }]}))
+
+        evidence = {"success": True, "changes": [{"path": f"{i}.txt"} for i in range(5)]}
+        with (Client(enterprise=True, credentials=AnonymousCredentials(), project="fixture", location="global") as client,
+              patch.object(client._api_client, "async_request", respond),
+              patch.object(Gemini, "api_client", client),
+              patch("git_agent.agent.inspection_for_publication", return_value=evidence) as inspect):
+            await self.ask(self.repo, publication=True)
+
+        inspect.assert_called_once_with(str(self.repo))
+        first, second = requests
+        self.assertIn("Call inspect_repository exactly once", str(first["systemInstruction"]))
+        self.assertNotIn("toolConfig", first)
+        self.assertEqual(first["tools"][0]["functionDeclarations"][0]["name"], "inspect_repository")
+        self.assertEqual(second["tools"], first["tools"])
+        self.assertEqual(second["toolConfig"], {"functionCallingConfig": {"mode": "NONE"}})
+        instruction = str(second["systemInstruction"])
+        self.assertIn("already been collected", instruction)
+        self.assertIn("only a final textual", instruction)
+        self.assertNotIn("Call inspect_repository", instruction)
+        _, call, result = second["contents"]
+        self.assertEqual(call["parts"][0]["thoughtSignature"], "YWJj")
+        self.assertEqual(result["parts"][0]["functionResponse"]["response"], evidence)
+        self.assertNotIn(str(self.repo), json.dumps(requests))
+        self.assertTrue(completed_review(await self.session_document(), "Review five changes."))
+
+    async def test_publication_rejects_mixed_or_streamed_report_calls(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                self.session = await self.runner.session_service.create_session(app_name="git_agent", user_id="fixture")
+                requests = []
+
+                async def generate(_model, request, stream=False):
+                    requests.append(request)
+                    tool = types.Part.from_function_call(name="inspect_repository", args={})
+                    draft = types.Part(text="Unverified draft")
+                    if len(requests) == 1:
+                        parts = [tool]
+                    elif partial:
+                        yield LlmResponse(content=types.ModelContent(parts=[tool]), partial=True)
+                        parts = [draft]
+                    else:
+                        parts = [draft, tool]
+                    yield LlmResponse(content=types.ModelContent(parts=parts), finish_reason=types.FinishReason.STOP)
+
+                with (patch.object(Gemini, "generate_content_async", generate),
+                      patch("git_agent.agent.inspection_for_publication", return_value={"success": True}) as inspect):
+                    events = await self.ask(self.repo, publication=True)
+                inspect.assert_called_once_with(str(self.repo))
+                self.assertEqual(len(requests), 2)
+                self.assertFalse(any(event.actions.state_delta.get(COMPLETION_KEY) for event in events))
+                document = await self.session_document()
+                self.assertFalse(completed_review(document))
+                self.assertNotIn("Unverified draft", json.dumps(document))
+                self.assertEqual(review_metadata(document, verified=False)["failure_reason"], "unexpected_tool_call")
+
     async def test_autonomous_inspection_and_final_report(self) -> None:
         requests = []
 
@@ -213,7 +281,9 @@ class AgentTests(IsolatedAsyncioTestCase):
         declaration, = first.config.tools[0].function_declarations
         self.assertEqual(declaration.name, "inspect_repository")
         self.assertFalse(declaration.parameters and declaration.parameters.properties)
-        self.assertIsNone(second.config.tools)
+        self.assertIsNone(first.config.tool_config)
+        self.assertEqual(second.config.tools, first.config.tools)
+        self.assertEqual(second.config.tool_config.function_calling_config.mode, "NONE")
         self.assertEqual(second.contents[-2].parts[-1].thought_signature, b"fixture-signature")
         payload = second.contents[-1].parts[0].function_response.response
         self.assertEqual(payload["branch"], "main")
